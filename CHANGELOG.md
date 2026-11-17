@@ -9,6 +9,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - New `socket.response_compression_min_bytes` config option for client API minimum response size before compression is attempted. Maximum 1048576 bytes.
 - New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted. Maximum 1048576 bytes.
 - Add support for `zstd` compression method for responses from both the client and console APIs.
+- Introduce IAP Subscription Notification types for subscriptions in grace period and on hold for registered hooks.
 
 ### Changed
 - The HTTP API and console gateways call their gRPC services in-process instead of over a loopback connection.
@@ -35,6 +36,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - The console admin password is now compared in constant time.
 - The console no longer sends new console user details to Heroic Labs when users are added, and the newsletter subscription option is ignored.
 - Build with Go 1.27.5.
+- Trigger the IAP Subscription Notification hooks for more types of Apple and Google notifications, when applicable.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.
@@ -82,6 +84,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - JavaScript/TypeScript authoritative match handlers are now interrupted when their match stops, rather than running to completion.
 - Fix storage index entries recording read and write permissions of 0 for objects written without explicit permissions, which hid them from their owners in index listings.
 - Fix writing the same storage object more than once in one call not always keeping the last write, and the storage index keeping an entry for each write.
+- Improve Apple and Google IAP Subscription tracking of status and expiry.
 
 ## [3.42.0] - 2026-11-03
 ### Added
