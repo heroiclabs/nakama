@@ -33,6 +33,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Preserve sender username in JavaScript/TypeScript authoritative match dispatcher broadcasts.
 - Fix potential error when party list operation inputs and cursor do not match.
 - Fix matchmaker session conflict flag usage across combinations being considered for matching.
+- Storage index list cursors now give stable pagination when entries change between pages.
 
 ## [3.42.0] - 2026-11-03
 ### Added
