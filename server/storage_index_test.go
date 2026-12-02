@@ -15,8 +15,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/gob"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -327,6 +331,8 @@ func TestLocalStorageIndex_List(t *testing.T) {
 
 		u1 := uuid.Must(uuid.NewV4())
 		InsertUser(t, db, u1)
+		u2 := uuid.Must(uuid.NewV4())
+		InsertUser(t, db, u2)
 
 		indexName := "test_index_only"
 		collection := "test_collection"
@@ -372,7 +378,7 @@ func TestLocalStorageIndex_List(t *testing.T) {
 			},
 		}
 		so3 := &StorageOpWrite{
-			OwnerID: u1.String(),
+			OwnerID: u2.String(),
 			Object: &api.WriteStorageObject{
 				Collection: collection,
 				Key:        key,
@@ -816,5 +822,78 @@ func TestLocalStorageIndex_Delete(t *testing.T) {
 	}
 	if _, err = StorageDeleteObjects(ctx, logger, db, storageIdx, true, delOps); err != nil {
 		t.Fatalf("Failed to teardown: %s", err.Error())
+	}
+}
+
+func TestLocalStorageIndex_ListStableCursor(t *testing.T) {
+	ctx := context.Background()
+	u := uuid.Must(uuid.NewV4()).String()
+
+	// Cursor shape before After was added.
+	oldCursorBuf := new(bytes.Buffer)
+	if err := gob.NewEncoder(oldCursorBuf).Encode(struct {
+		Query  string
+		Offset int
+		Limit  int
+		Order  []string
+	}{Query: "*", Offset: 2, Limit: 2}); err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name      string
+		query     string
+		order     []string
+		cursor    string
+		deleteKey string
+		writeKey  string
+		writeN    int
+		expected  []string
+	}{
+		{name: "delete seen", query: "*", deleteKey: "k0", expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
+		{name: "delete cursor object", query: "*", deleteKey: "k1", expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
+		{name: "update seen", query: "*", writeKey: "k0", expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
+		{name: "update seen explicit order", query: "*", order: []string{"value.n"}, writeKey: "k0", expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
+		{name: "add ahead explicit order", query: "*", order: []string{"value.n"}, writeKey: "ka", writeN: -1, expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
+		{name: "score boundary", query: "value.n:0 value.g:1", deleteKey: "k1", expected: []string{"k1", "k3", "k5", "k0", "k2", "k4"}},
+		{name: "old offset cursor", query: "*", cursor: base64.RawURLEncoding.EncodeToString(oldCursorBuf.Bytes()), expected: []string{"k2", "k3", "k4", "k5"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			si, _ := NewLocalStorageIndex(logger, nil, &StorageConfig{}, metrics)
+			if err := si.CreateIndex(ctx, "idx", "c", "", []string{"n", "g"}, []string{"n"}, 100, true); err != nil {
+				t.Fatal(err)
+			}
+			objects := make([]*api.StorageObject, 0, 6)
+			for i := range 6 {
+				objects = append(objects, &api.StorageObject{Collection: "c", Key: fmt.Sprintf("k%d", i), UserId: u, Value: fmt.Sprintf(`{"n":0,"g":%d}`, i%2)})
+			}
+			si.Write(ctx, objects)
+
+			keys := make([]string, 0, len(tc.expected))
+			cursor := tc.cursor
+			for page := 0; page < 10; page++ {
+				list, next, err := si.List(ctx, uuid.Nil, "idx", tc.query, 2, tc.order, cursor)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, o := range list.Objects {
+					keys = append(keys, o.Key)
+				}
+				if page == 0 && tc.deleteKey != "" {
+					si.Delete(ctx, StorageOpDeletes{{OwnerID: u, ObjectID: &api.DeleteStorageObjectId{Collection: "c", Key: tc.deleteKey}}})
+				}
+				if page == 0 && tc.writeKey != "" {
+					si.Write(ctx, []*api.StorageObject{{Collection: "c", Key: tc.writeKey, UserId: u, Value: fmt.Sprintf(`{"n":%d,"g":0}`, tc.writeN)}})
+				}
+				if next == "" {
+					break
+				}
+				cursor = next
+			}
+
+			assert.Equal(t, tc.expected, keys)
+		})
 	}
 }
