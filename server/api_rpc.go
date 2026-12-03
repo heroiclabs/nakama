@@ -42,7 +42,8 @@ var (
 	rpcFunctionNotFoundBytes = []byte(`{"error":"RPC function not found","message":"RPC function not found","code":5}`)
 	internalServerErrorBytes = []byte(`{"error":"Internal Server Error","message":"Internal Server Error","code":13}`)
 	badJSONBytes             = []byte(`{"error":"json: cannot unmarshal object into Go value of type string","message":"json: cannot unmarshal object into Go value of type string","code":3}`)
-	requestBodyTooLargeBytes = []byte(`{"code":3, "message":"http: request body too large"}`)
+	requestBodyTooLargeBytes     = []byte(`{"code":3, "message":"http: request body too large"}`)
+	requestBodyTooLargeHTTPStatus = http.StatusRequestEntityTooLarge
 )
 
 func (s *ApiServer) RpcFuncHttp(w http.ResponseWriter, r *http.Request) {
@@ -160,7 +161,7 @@ func (s *ApiServer) RpcFuncHttp(w http.ResponseWriter, r *http.Request) {
 			// Request body too large.
 			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 				w.Header().Set("content-type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
+				w.WriteHeader(requestBodyTooLargeHTTPStatus)
 				sentBytes, err = w.Write(requestBodyTooLargeBytes)
 				if err != nil {
 					logger.Debug("Error writing response to client", zap.Error(err))
