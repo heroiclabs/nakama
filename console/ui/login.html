@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Nakama</title>
+</head>
+<body>
+<script>
+  sessionStorage.removeItem("SESSION_TOKENS");
+  localStorage.setItem("SESSION_TOKENS", JSON.stringify({
+    accessToken: "{{token}}"
+  }));
+  window.location.replace("/")
+</script>
+</body>
+</html>
