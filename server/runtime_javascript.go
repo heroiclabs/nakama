@@ -2198,6 +2198,7 @@ func (rp *RuntimeProviderJS) TournamentEnd(ctx context.Context, tournament *api.
 	_ = tournamentObj.Set("startActive", tournament.StartActive)
 	_ = tournamentObj.Set("endActive", tournament.EndActive)
 	_ = tournamentObj.Set("canEnter", tournament.CanEnter)
+	_ = tournamentObj.Set("joinRequired", tournament.JoinRequired)
 	if tournament.PrevReset != 0 {
 		_ = tournamentObj.Set("prevReset", tournament.PrevReset)
 	}
@@ -2275,6 +2276,7 @@ func (rp *RuntimeProviderJS) TournamentReset(ctx context.Context, tournament *ap
 	_ = tournamentObj.Set("startActive", tournament.StartActive)
 	_ = tournamentObj.Set("endActive", tournament.EndActive)
 	_ = tournamentObj.Set("canEnter", tournament.CanEnter)
+	_ = tournamentObj.Set("joinRequired", tournament.JoinRequired)
 	if tournament.PrevReset != 0 {
 		_ = tournamentObj.Set("prevReset", tournament.PrevReset)
 	}
