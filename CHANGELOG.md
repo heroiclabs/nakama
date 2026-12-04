@@ -4,6 +4,9 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Added
+- Introduce IAP Subscription Notification types for subscriptions in grace period and on hold for registered hooks.
+
 ### Changed
 - More consistent time and memory performance in default matchmaker selection.
 - Stop HTTP RPC error responses from including the JavaScript runtime stack trace.
@@ -13,6 +16,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Limit Fleet Manager namespaces to a URL-safe character set.
 - Matchmaker now gives higher priority to longest-waiting groups by average wait time.
 - Accept Google `google_auth.credentials_json` without `redirect_uris`, as downloaded for Play Games server-side access.
+- Trigger the IAP Subscription Notification hooks for more types of Apple and Google notifications, when applicable.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.
@@ -33,6 +37,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Preserve sender username in JavaScript/TypeScript authoritative match dispatcher broadcasts.
 - Fix potential error when party list operation inputs and cursor do not match.
 - Fix matchmaker session conflict flag usage across combinations being considered for matching.
+- Improve Apple and Google IAP Subscription tracking of status and expiry.
 
 ## [3.42.0] - 2026-11-03
 ### Added
