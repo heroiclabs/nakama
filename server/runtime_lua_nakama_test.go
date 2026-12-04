@@ -18,6 +18,8 @@ import (
 	"context"
 	"strings"
 	"testing"
+
+	lua "github.com/heroiclabs/nakama/v3/internal/gopher-lua"
 )
 
 // tournament_list documents startTime and endTime as optional with a default of -1, and -1 is the
@@ -77,5 +79,39 @@ nakama.register_rpc(test, "test")`,
 		if err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("tournament_list %q was not rejected by the argument check: %v", tc.payload, err)
 		}
+	}
+}
+
+func TestRuntimeLuaCronAcceptsUnixEpoch(t *testing.T) {
+	luaModule := &RuntimeLuaNakamaModule{}
+	goModule := &RuntimeGoNakamaModule{}
+	for _, tc := range []struct {
+		name  string
+		luaFn lua.LGFunction
+		goFn  func(string, int64) (int64, error)
+	}{
+		{"cron_next", luaModule.cronNext, goModule.CronNext},
+		{"cron_prev", luaModule.cronPrev, goModule.CronPrev},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const expression = "0 0 * * *"
+			want, err := tc.goFn(expression, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			l := lua.NewState()
+			defer l.Close()
+			fn := l.NewFunction(tc.luaFn)
+			if err := l.CallByParam(lua.P{Fn: fn, NRet: 1, Protect: true}, lua.LString(expression), lua.LNumber(0)); err != nil {
+				t.Fatal(err)
+			}
+			if got := l.Get(-1); got != lua.LNumber(want) {
+				t.Fatalf("got %v, want %d", got, want)
+			}
+			l.Pop(1)
+			if err := l.CallByParam(lua.P{Fn: fn, NRet: 1, Protect: true}, lua.LString(expression)); err == nil {
+				t.Fatal("missing timestamp was accepted")
+			}
+		})
 	}
 }
