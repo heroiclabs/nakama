@@ -19,13 +19,11 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -46,7 +44,6 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 	_ "google.golang.org/grpc/encoding/gzip" // enable gzip compression on server for grpc
 	"google.golang.org/grpc/grpclog"
 	"google.golang.org/grpc/metadata"
@@ -108,17 +105,19 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		gatewayContextTimeoutMs = fmt.Sprintf("%vm", config.GetSocket().IdleTimeoutMs)
 	}
 
+	apiInterceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
+		ctx, err := securityInterceptorFunc(logger, config, sessionCache, ctx, req, info)
+		if err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+
 	serverOpts := []grpc.ServerOption{
 		grpc.StatsHandler(&MetricsGrpcHandler{MetricsFn: metrics.Api, Metrics: metrics}),
 		grpc.MaxRecvMsgSize(int(config.GetSocket().MaxRequestSizeBytes)),
-		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
-			ctx, err := securityInterceptorFunc(logger, config, sessionCache, ctx, req, info)
-			if err != nil {
-				return nil, err
-			}
-			return handler(ctx, req)
-		}),
+		grpc.UnaryInterceptor(apiInterceptor),
 	}
 	if config.GetSocket().TLSCert != nil {
 		serverOpts = append(serverOpts, grpc.Creds(credentials.NewServerTLSFromCert(&config.GetSocket().TLSCert[0])))
@@ -200,34 +199,11 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 			},
 		}),
 	)
-	dialAddr := fmt.Sprintf("127.0.0.1:%d", config.GetSocket().Port-1)
-	if config.GetSocket().Address != "" {
-		dialAddr = fmt.Sprintf("%v:%d", config.GetSocket().Address, config.GetSocket().Port-1)
-	}
-	dialOpts := []grpc.DialOption{
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(int(config.GetSocket().MaxRequestSizeBytes)),
-			grpc.MaxCallRecvMsgSize(math.MaxInt32),
-		),
-		//grpc.WithStatsHandler(&ocgrpc.ClientHandler{}),
-	}
-	if config.GetSocket().TLSCert != nil {
-		// GRPC-Gateway only ever dials 127.0.0.1 so we can be lenient on server certificate validation.
-		certPool := x509.NewCertPool()
-		if !certPool.AppendCertsFromPEM(config.GetSocket().CertPEMBlock) {
-			startupLogger.Fatal("Failed to load PEM certificate from socket SSL certificate file")
-		}
-		cert := credentials.NewTLS(&tls.Config{RootCAs: certPool, InsecureSkipVerify: true})
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(cert))
-	} else {
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
-	if err := apigrpc.RegisterNakamaHandlerFromEndpoint(ctx, grpcGateway, dialAddr, dialOpts); err != nil {
+
+	localConn := newLocalGatewayClientConn(apigrpc.Nakama_ServiceDesc, s, apiInterceptor, metrics.Api, int(config.GetSocket().MaxRequestSizeBytes))
+	if err := apigrpc.RegisterNakamaHandlerClient(ctx, grpcGateway, apigrpc.NewNakamaClient(localConn)); err != nil {
 		startupLogger.Fatal("API server gateway registration failed", zap.Error(err))
 	}
-	//if err := apigrpc.RegisterNakamaHandlerServer(ctx, grpcGateway, s); err != nil {
-	//	startupLogger.Fatal("API server gateway registration failed", zap.Error(err))
-	//}
 
 	grpcGatewayRouter := mux.NewRouter()
 	// Special case routes. Do NOT enable compression on WebSocket route, it results in "http: response.Write on hijacked connection" errors.
@@ -666,22 +642,13 @@ func decompressHandler(logger *zap.Logger, h http.Handler) http.HandlerFunc {
 func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx context.Context) (string, string) {
 	var candidateAddresses []string
 	md, _ := metadata.FromIncomingContext(ctx)
-	if ips := md.Get("x-forwarded-for"); len(ips) > 0 {
-		// Look for gRPC-Gateway / LB header.
-		candidateAddresses = strings.Split(ips[0], ",")
-		// Handle grpc-gateway loopback peer
-		if len(candidateAddresses) > 1 {
-			if peerInfo, ok := peer.FromContext(ctx); ok {
-				if host, _, err := net.SplitHostPort(peerInfo.Addr.String()); err == nil {
-					if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-						candidateAddresses = candidateAddresses[:len(candidateAddresses)-1]
-					}
-				}
-			}
-		}
-	} else if peerInfo, ok := peer.FromContext(ctx); ok {
-		// If missing, try to look up gRPC peer info.
-		candidateAddresses = []string{peerInfo.Addr.String()}
+	for _, ips := range md.Get("x-forwarded-for") {
+		// Addresses forwarded by proxies, including the HTTP client address the gRPC-Gateway appends.
+		candidateAddresses = append(candidateAddresses, strings.Split(ips, ",")...)
+	}
+	if peerInfo, ok := peer.FromContext(ctx); ok {
+		// A direct gRPC connection. The connected peer is the last hop, after any addresses it forwarded.
+		candidateAddresses = append(candidateAddresses, peerInfo.Addr.String())
 	}
 
 	return extractClientAddress(logger, config, candidateAddresses, ctx, "context")
@@ -689,13 +656,12 @@ func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx cont
 
 func extractClientAddressFromRequest(logger *zap.Logger, config Config, r *http.Request) (string, string) {
 	var candidateAddresses []string
-	if ips := r.Header.Get("x-forwarded-for"); len(ips) > 0 {
-		// Look for a LB header.
-		candidateAddresses = strings.Split(ips, ",")
-	} else {
-		// If missing, fall back to the remote address.
-		candidateAddresses = []string{r.RemoteAddr}
+	for _, ips := range r.Header.Values("X-Forwarded-For") {
+		// Addresses forwarded by proxies.
+		candidateAddresses = append(candidateAddresses, strings.Split(ips, ",")...)
 	}
+	// The connected peer is the last hop, after any addresses it forwarded, as the gRPC-Gateway also records it.
+	candidateAddresses = append(candidateAddresses, r.RemoteAddr)
 
 	return extractClientAddress(logger, config, candidateAddresses, r, "request")
 }

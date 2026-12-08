@@ -8,6 +8,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.
 
 ### Changed
+- The HTTP API and console gateways call their gRPC services in-process instead of over a loopback connection.
 - More consistent time and memory performance in default matchmaker selection.
 - Stop HTTP RPC error responses from including the JavaScript runtime stack trace.
 - JavaScript/TypeScript runtime authoritative matches now check for `null` returns from terminate and signal earlier.
@@ -17,6 +18,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Matchmaker now gives higher priority to longest-waiting groups by average wait time.
 - Accept Google `google_auth.credentials_json` without `redirect_uris`, as downloaded for Play Games server-side access.
 - Real-time socket connections now use the `coder/websocket` library, with fewer allocations per message and no locking shared between socket reads and writes.
+- Client IP detection now treats the connected peer as the last hop for every request type, applying `socket.proxy_count` consistently. Deployments behind a load balancer that adds `X-Forwarded-For` need `socket.proxy_count` of at least 1, the default. Proxies on the same host connecting over loopback are not counted, so `socket.proxy_count` should not be increased for them.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.

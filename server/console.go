@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"net/http"
 	"net/http/pprof"
@@ -43,7 +42,6 @@ import (
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 )
@@ -116,17 +114,19 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 		gatewayContextTimeoutMs = fmt.Sprintf("%vm", config.GetConsole().IdleTimeoutMs)
 	}
 
+	consoleInterceptor := chainUnaryInterceptors(
+		func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+			ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
+			return handler(ctx, req)
+		},
+		consoleAuthInterceptor(logger, config, consoleSessionCache, loginAttemptCache),
+		consoleAuditLogInterceptor(logger, db),
+	)
+
 	serverOpts := []grpc.ServerOption{
 		//grpc.StatsHandler(&ocgrpc.ServerHandler{IsPublicEndpoint: true}),
 		grpc.MaxRecvMsgSize(int(config.GetConsole().MaxMessageSizeBytes)),
-		grpc.ChainUnaryInterceptor(
-			func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-				ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
-				return handler(ctx, req)
-			},
-			consoleAuthInterceptor(logger, config, consoleSessionCache, loginAttemptCache),
-			consoleAuditLogInterceptor(logger, db),
-		),
+		grpc.UnaryInterceptor(consoleInterceptor),
 	}
 	grpcServer := grpc.NewServer(serverOpts...)
 
@@ -197,18 +197,8 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 		}),
 	)
 
-	dialAddr := fmt.Sprintf("127.0.0.1:%d", config.GetConsole().Port-3)
-	if config.GetConsole().Address != "" {
-		dialAddr = fmt.Sprintf("%v:%d", config.GetConsole().Address, config.GetConsole().Port-3)
-	}
-	dialOpts := []grpc.DialOption{
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(int(config.GetConsole().MaxMessageSizeBytes)),
-			grpc.MaxCallRecvMsgSize(math.MaxInt32),
-		),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	}
-	if err := console.RegisterConsoleHandlerFromEndpoint(ctx, grpcGateway, dialAddr, dialOpts); err != nil {
+	localConn := newLocalGatewayClientConn(console.Console_ServiceDesc, s, consoleInterceptor, nil, int(config.GetConsole().MaxMessageSizeBytes))
+	if err := console.RegisterConsoleHandlerClient(ctx, grpcGateway, console.NewConsoleClient(localConn)); err != nil {
 		startupLogger.Fatal("Console server gateway registration failed", zap.Error(err))
 	}
 
