@@ -19,6 +19,7 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/rtapi"
@@ -40,8 +41,9 @@ type Pipeline struct {
 	tracker              Tracker
 	router               MessageRouter
 	runtime              *Runtime
-	node                 string
 	metrics              Metrics
+	node                 string
+	processingTimeout    time.Duration
 }
 
 func NewPipeline(logger *zap.Logger, config Config, db *sql.DB, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, sessionRegistry SessionRegistry, statusRegistry StatusRegistry, matchRegistry MatchRegistry, partyRegistry PartyRegistry, matchmaker Matchmaker, tracker Tracker, router MessageRouter, runtime *Runtime, metrics Metrics) *Pipeline {
@@ -61,6 +63,7 @@ func NewPipeline(logger *zap.Logger, config Config, db *sql.DB, protojsonMarshal
 		runtime:              runtime,
 		node:                 config.GetName(),
 		metrics:              metrics,
+		processingTimeout:    time.Duration(config.GetSocket().ProcessingTimeoutMs) * time.Millisecond,
 	}
 }
 
@@ -154,6 +157,9 @@ func (p *Pipeline) ProcessRequest(logger *zap.Logger, session Session, in *rtapi
 	}
 
 	var messageName, messageNameID string
+
+	ctx, cancelFn := context.WithTimeout(ctx, p.processingTimeout)
+	defer cancelFn()
 
 	switch in.Message.(type) {
 	case *rtapi.Envelope_Rpc:

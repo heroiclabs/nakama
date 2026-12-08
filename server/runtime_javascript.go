@@ -675,10 +675,26 @@ func (r *RuntimeJS) InvokeFunction(execMode RuntimeExecutionMode, id string, fn 
 }
 
 func (r *RuntimeJS) invokeFunction(execMode RuntimeExecutionMode, id string, fn goja.Callable, args ...goja.Value) (goja.Value, error, codes.Code) {
+	ctx := r.nakamaModule.ctx
+	stopInterrupt := r.interruptOnDone(ctx)
 	// First argument is null because the js fn is not executed in the context of an object.
 	retVal, err := fn(goja.Null(), args...)
+	stopInterrupt()
 	if err != nil {
-		logger, _ := LoggerWithTraceId(r.nakamaModule.ctx, r.logger)
+		logger, _ := LoggerWithTraceId(ctx, r.logger)
+		if intErr, ok := errors.AsType[*goja.InterruptedError](err); ok {
+			// Interrupts only come from the context being done, and carry its cause.
+			cause := intErr.Unwrap()
+			if cause == nil {
+				cause = err
+			}
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(cause, context.DeadlineExceeded) {
+				logger.Warn("JavaScript runtime function interrupted, deadline exceeded", zap.String("mode", execMode.String()), zap.String("id", id), zap.Error(cause))
+				return nil, cause, codes.DeadlineExceeded
+			}
+			logger.Debug("JavaScript runtime function interrupted, context cancelled", zap.String("mode", execMode.String()), zap.String("id", id), zap.Error(cause))
+			return nil, cause, codes.Canceled
+		}
 		if exErr, ok := errors.AsType[*goja.Exception](err); ok {
 			errMsg := exErr.Error()
 			errCode := codes.Internal
@@ -712,6 +728,29 @@ func (r *RuntimeJS) invokeFunction(execMode RuntimeExecutionMode, id string, fn 
 	}
 
 	return retVal, nil, codes.OK
+}
+
+// interruptOnDone interrupts any JavaScript running on this runtime once ctx is done, since the JavaScript VM does not
+// observe contexts itself. Interrupts cannot be caught by JavaScript code. The returned function stops watching ctx, and
+// must be called once the invocation returns and before the runtime is used again, as it also clears any interrupt so
+// the next invocation is not affected by this one.
+func (r *RuntimeJS) interruptOnDone(ctx context.Context) func() {
+	if ctx == nil || ctx.Done() == nil {
+		return func() {}
+	}
+	interrupted := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		r.vm.Interrupt(context.Cause(ctx))
+		close(interrupted)
+	})
+	return func() {
+		if !stop() {
+			// The interrupt has been triggered, possibly after the invocation already returned. Wait for it to land so it
+			// cannot be left pending once cleared below.
+			<-interrupted
+		}
+		r.vm.ClearInterrupt()
+	}
 }
 
 func (rp *RuntimeProviderJS) Get(ctx context.Context) (*RuntimeJS, error) {

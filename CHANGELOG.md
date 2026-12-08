@@ -4,6 +4,9 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Added
+- Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.
+
 ### Changed
 - More consistent time and memory performance in default matchmaker selection.
 - Stop HTTP RPC error responses from including the JavaScript runtime stack trace.
@@ -13,6 +16,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Limit Fleet Manager namespaces to a URL-safe character set.
 - Matchmaker now gives higher priority to longest-waiting groups by average wait time.
 - Accept Google `google_auth.credentials_json` without `redirect_uris`, as downloaded for Play Games server-side access.
+- Real-time socket connections now use the `coder/websocket` library, with fewer allocations per message and no locking shared between socket reads and writes.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.
@@ -33,6 +37,15 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Preserve sender username in JavaScript/TypeScript authoritative match dispatcher broadcasts.
 - Fix potential error when party list operation inputs and cursor do not match.
 - Fix matchmaker session conflict flag usage across combinations being considered for matching.
+- Slow socket writes to a client no longer delay processing of messages received from that client.
+- Fix a race where a server-initiated socket close could drop its close reason and final notifications, such as ban or single socket notices.
+- Server-initiated socket closes triggered while processing a client message no longer always wait the full close ack timeout.
+- Socket close reasons longer than the WebSocket limit are now truncated, rather than preventing the close message from being sent.
+- JSON format sockets now report messages that cannot be encoded as errors, rather than sending an empty message to the client.
+- Runtime shutdown function contexts now release their resources once the shutdown function returns.
+- Real-time message processing, including hooks and RPC functions, is now cancelled when the client's connection times out or fails, rather than continuing for a client that has gone.
+- JavaScript runtime functions now stop running when their context is cancelled or times out, rather than only failing their next Nakama API call.
+- Real-time RPC functions now receive the request trace ID in their context, for consistent log correlation.
 
 ## [3.42.0] - 2026-11-03
 ### Added

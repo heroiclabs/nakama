@@ -201,7 +201,10 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 		logger.Fatal("Console signing key must be set", zap.String("param", "console.signing_key"))
 	}
 	if c.GetSocket().CloseAckWaitMs < 1 {
-		logger.Fatal("Socket close ack timeout milliseconds must be >= 1", zap.Int("socket.close_ack_wait", c.GetSocket().CloseAckWaitMs))
+		logger.Fatal("Socket close ack timeout milliseconds must be >= 1", zap.Int("socket.close_ack_wait_ms", c.GetSocket().CloseAckWaitMs))
+	}
+	if c.GetSocket().CloseAckWaitMs > 5_000 {
+		logger.Warn("Socket close ack timeout milliseconds values above 5000 are capped to 5000", zap.Int("socket.close_ack_wait_ms", c.GetSocket().CloseAckWaitMs))
 	}
 	if p := c.GetSocket().Protocol; p != "tcp" && p != "tcp4" && p != "tcp6" {
 		logger.Fatal("Socket protocol must be one of: tcp, tcp4, tcp6", zap.String("socket.protocol", c.GetSocket().Protocol))
@@ -229,6 +232,9 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	}
 	if c.GetSocket().PingPeriodMs >= c.GetSocket().PongWaitMs {
 		logger.Fatal("Ping period value must be less than pong wait value", zap.Int("socket.ping_period_ms", c.GetSocket().PingPeriodMs), zap.Int("socket.pong_wait_ms", c.GetSocket().PongWaitMs))
+	}
+	if c.GetSocket().ProcessingTimeoutMs < 1 {
+		logger.Fatal("Socket processing timeout milliseconds must be > 0", zap.Int("socket.processing_timeout_ms", c.GetSocket().ProcessingTimeoutMs))
 	}
 	if c.GetRuntime().GetLuaMinCount() < 0 {
 		logger.Fatal("Minimum Lua runtime instance count must be >= 0", zap.Int("runtime.lua_min_count", c.GetRuntime().GetLuaMinCount()))
@@ -841,7 +847,8 @@ type SocketConfig struct {
 	PongWaitMs           int               `yaml:"pong_wait_ms" json:"pong_wait_ms" usage:"Time in milliseconds to wait between pong messages received from the client. Used for real-time connections."`
 	PingPeriodMs         int               `yaml:"ping_period_ms" json:"ping_period_ms" usage:"Time in milliseconds to wait between sending ping messages to the client. This value must be less than the pong_wait_ms. Used for real-time connections."`
 	PingBackoffThreshold int               `yaml:"ping_backoff_threshold" json:"ping_backoff_threshold" usage:"Minimum number of messages received from the client during a single ping period that will delay the sending of a ping until the next ping period, to avoid sending unnecessary pings on regularly active connections. Default 20."`
-	CloseAckWaitMs       int               `yaml:"close_ack_wait_ms" json:"close_ack_wait_ms" usage:"Time in milliseconds to wait for a close ack from the client when closing the connection. Used for real-time connections."`
+	CloseAckWaitMs       int               `yaml:"close_ack_wait_ms" json:"close_ack_wait_ms" usage:"Time in milliseconds to wait for a close ack from the client when closing the connection, up to a maximum of 5000. Used for real-time connections."`
+	ProcessingTimeoutMs  int               `yaml:"processing_timeout_ms" json:"processing_timeout_ms" usage:"Maximum time in milliseconds to process a single message received from the client, including any before and after hooks and RPC functions it triggers. Once exceeded, the context they were given is cancelled. Default 10,000. Used for real-time connections."`
 	OutgoingQueueSize    int               `yaml:"outgoing_queue_size" json:"outgoing_queue_size" usage:"The maximum number of messages waiting to be sent to the client. If this is exceeded the client is considered too slow and will disconnect. Used when processing real-time connections."`
 	SSLCertificate       string            `yaml:"ssl_certificate" json:"ssl_certificate" usage:"Path to certificate file if you want the server to use SSL directly. Must also supply ssl_private_key. NOT recommended for production use."`
 	SSLPrivateKey        string            `yaml:"ssl_private_key" json:"ssl_private_key" usage:"Path to private key file if you want the server to use SSL directly. Must also supply ssl_certificate. NOT recommended for production use."`
@@ -921,6 +928,7 @@ func NewSocketConfig() *SocketConfig {
 		PongWaitMs:           25000,
 		PingPeriodMs:         15000,
 		PingBackoffThreshold: 20,
+		ProcessingTimeoutMs:  10_000,
 		OutgoingQueueSize:    64,
 		SSLCertificate:       "",
 		SSLPrivateKey:        "",

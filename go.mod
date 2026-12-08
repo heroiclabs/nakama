@@ -6,6 +6,7 @@ require (
 	github.com/blugelabs/bluge v0.2.2
 	github.com/blugelabs/bluge_segment_api v0.2.0
 	github.com/blugelabs/query_string v0.3.0
+	github.com/coder/websocket v1.8.16
 	github.com/dgryski/dgoogauth v0.0.0-20190221195224-5a805980a5f3
 	github.com/dop251/goja v0.0.0-20261102140139-622d10077b6c
 	github.com/felixge/httpsnoop v1.1.0
@@ -14,7 +15,6 @@ require (
 	github.com/golang/snappy v1.0.0
 	github.com/gorilla/handlers v1.5.2
 	github.com/gorilla/mux v1.8.1
-	github.com/gorilla/websocket v1.5.3
 	github.com/grpc-ecosystem/grpc-gateway/v2 v2.33.0
 	github.com/heroiclabs/nakama-common v1.49.1-0.20261109142731-34c21734aa15
 	github.com/heroiclabs/sql-migrate v0.0.0-20260723131912-797198e52567
