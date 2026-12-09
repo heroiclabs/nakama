@@ -582,12 +582,11 @@ SELECT collection, key, user_id, value, version, read, write, create_time, updat
 
 func StorageWriteObjects(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Metrics, storageIndex StorageIndex, authoritativeWrite bool, ops StorageOpWrites) (*api.StorageObjectAcks, codes.Code, error) {
 	var acks []*api.StorageObjectAck
-	var sortedWrites StorageOpWrites
 
 	if err := ExecuteInTxPgx(ctx, db, func(tx pgx.Tx) error {
 		// If the transaction is retried ensure we wipe any acks that may have been prepared by previous attempts.
 		var writeErr error
-		sortedWrites, acks, writeErr = storageWriteObjects(ctx, logger, metrics, tx, authoritativeWrite, ops)
+		acks, writeErr = storageWriteObjects(ctx, logger, metrics, tx, authoritativeWrite, ops)
 		if writeErr != nil {
 			if errors.Is(writeErr, runtime.ErrStorageRejectedVersion) {
 				return StatusError(codes.FailedPrecondition, "Storage write rejected.", writeErr)
@@ -607,12 +606,12 @@ func StorageWriteObjects(ctx context.Context, logger *zap.Logger, db *sql.DB, me
 		return nil, codes.Internal, err
 	}
 
-	storageIndexWrite(ctx, storageIndex, sortedWrites, acks)
+	storageIndexWrite(ctx, storageIndex, ops, acks)
 
 	return &api.StorageObjectAcks{Acks: acks}, codes.OK, nil
 }
 
-func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metrics, tx pgx.Tx, authoritativeWrite bool, ops StorageOpWrites) (StorageOpWrites, []*api.StorageObjectAck, error) {
+func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metrics, tx pgx.Tx, authoritativeWrite bool, ops StorageOpWrites) ([]*api.StorageObjectAck, error) {
 	// Ensure writes are processed in a consistent order to avoid deadlocks from concurrent operations.
 	// Sorting done on a copy to ensure we don't modify the input, which may be re-used on transaction retries.
 	sortedOps := make(StorageOpWrites, 0, len(ops))
@@ -645,16 +644,16 @@ func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metric
 			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 				if pgErr.Code == dbErrorUniqueViolation {
 					metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "version"}, 1)
-					return nil, nil, runtime.ErrStorageRejectedVersion
+					return nil, runtime.ErrStorageRejectedVersion
 				}
-				return nil, nil, err
+				return nil, err
 			} else if errors.Is(err, pgx.ErrNoRows) {
 				// Not every case from storagePrepWriteObject can return NoRows, but those
 				// which do are always ErrStorageRejectedVersion
 				metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "version"}, 1)
-				return nil, nil, runtime.ErrStorageRejectedVersion
+				return nil, runtime.ErrStorageRejectedVersion
 			}
-			return nil, nil, err
+			return nil, err
 		}
 
 		if !isUpsert {
@@ -663,11 +662,11 @@ func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metric
 			if !authoritativeWrite && resultWrite != 1 {
 				// - permission: non-authoritative write & original row write != 1
 				metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "permission"}, 1)
-				return nil, nil, runtime.ErrStorageRejectedPermission
+				return nil, runtime.ErrStorageRejectedPermission
 			} else if object.Version != "" {
 				// - version mismatch
 				metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "version"}, 1)
-				return nil, nil, runtime.ErrStorageRejectedVersion
+				return nil, runtime.ErrStorageRejectedVersion
 			}
 		}
 
@@ -682,7 +681,7 @@ func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metric
 		acks[indexedOps[op]] = ack
 	}
 
-	return sortedOps, acks, nil
+	return acks, nil
 }
 
 func StorageWriteWithRetries(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Metrics, storageIndex StorageIndex, objectIDs []*api.ReadStorageObjectId, updateFn func(objects []*api.StorageObject) ([]*runtime.StorageWrite, error), maxRetries int) (*api.StorageObjectAcks, error) {

@@ -25,6 +25,7 @@ import (
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/api"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -816,5 +817,78 @@ func TestLocalStorageIndex_Delete(t *testing.T) {
 	}
 	if _, err = StorageDeleteObjects(ctx, logger, db, storageIdx, true, delOps); err != nil {
 		t.Fatalf("Failed to teardown: %s", err.Error())
+	}
+}
+
+// Writes passed out of their sorted order must still be indexed with their own version, on every write path.
+func TestLocalStorageIndex_WriteOutOfOrderIndexesOwnVersions(t *testing.T) {
+	db := NewDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+
+	writePaths := []struct {
+		name  string
+		write func(t *testing.T, storageIdx StorageIndex, ops StorageOpWrites) []*api.StorageObjectAck
+	}{
+		{
+			name: "StorageWriteObjects",
+			write: func(t *testing.T, storageIdx StorageIndex, ops StorageOpWrites) []*api.StorageObjectAck {
+				acks, _, err := StorageWriteObjects(ctx, logger, db, metrics, storageIdx, true, ops)
+				require.NoError(t, err)
+				return acks.Acks
+			},
+		},
+		{
+			name: "MultiUpdate",
+			write: func(t *testing.T, storageIdx StorageIndex, ops StorageOpWrites) []*api.StorageObjectAck {
+				acks, _, err := MultiUpdate(ctx, logger, db, metrics, nil, ops, nil, storageIdx, nil, false)
+				require.NoError(t, err)
+				return acks
+			},
+		},
+	}
+
+	for _, wp := range writePaths {
+		t.Run(wp.name, func(t *testing.T) {
+			collection := GenerateString()
+			indexName := GenerateString()
+
+			storageIdx, err := NewLocalStorageIndex(logger, db, &StorageConfig{}, metrics)
+			require.NoError(t, err)
+			// Index only, so listing returns the version stored in the index rather than one read back from the database.
+			require.NoError(t, storageIdx.CreateIndex(ctx, indexName, collection, "", []string{"n"}, []string{}, 10, true))
+
+			// Keys in reverse of the order writes are executed in.
+			ops := StorageOpWrites{
+				{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "b", Value: `{"n":2}`}},
+				{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "a", Value: `{"n":1}`}},
+			}
+			t.Cleanup(func() {
+				deletes := make(StorageOpDeletes, 0, len(ops))
+				for _, op := range ops {
+					deletes = append(deletes, &StorageOpDelete{OwnerID: op.OwnerID, ObjectID: &api.DeleteStorageObjectId{Collection: collection, Key: op.Object.Key}})
+				}
+				_, _ = StorageDeleteObjects(ctx, logger, db, storageIdx, true, deletes)
+			})
+
+			acks := wp.write(t, storageIdx, ops)
+			require.Len(t, acks, len(ops))
+			ackByKey := make(map[string]*api.StorageObjectAck, len(acks))
+			for i, ack := range acks {
+				require.Equal(t, ops[i].Object.Key, ack.Key, "acks are in the same order as the writes")
+				ackByKey[ack.Key] = ack
+			}
+			require.NotEqual(t, ackByKey["a"].Version, ackByKey["b"].Version)
+
+			entries, _, err := storageIdx.List(ctx, uuid.Nil, indexName, "", 10, []string{}, "")
+			require.NoError(t, err)
+			require.Len(t, entries.Objects, len(ops))
+			for _, obj := range entries.Objects {
+				ack := ackByKey[obj.Key]
+				require.NotNil(t, ack, "unexpected key %q in index", obj.Key)
+				assert.Equal(t, ack.Version, obj.Version, "index version for key %q", obj.Key)
+			}
+		})
 	}
 }

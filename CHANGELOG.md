@@ -26,6 +26,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Drop support for unused legacy `deflate` compression method.
 - Request bodies carrying a `gzip` compression header no longer fall back to a plain read if decompression fails.
 - Compressed request bodies are now limited to the configured maximum request size after decompression, not only before.
+- Storage operations now return acknowledgements in the same order as the operations performed.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.
