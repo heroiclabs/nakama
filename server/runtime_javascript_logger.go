@@ -28,9 +28,15 @@ type jsLogger struct {
 	logger *zap.Logger
 }
 
+// NewJsLogger creates a JavaScript logger from a base logger, adding the trace ID from ctx if it has one.
 func NewJsLogger(ctx context.Context, r *goja.Runtime, logger *zap.Logger, fields ...zap.Field) (goja.Value, error) {
-	logger, _ = LoggerWithTraceId(ctx, logger.With(fields...))
-	l := &jsLogger{logger: logger}
+	logger, _ = LoggerWithTraceId(ctx, logger)
+	return newJsLoggerFrom(r, logger, fields...)
+}
+
+// newJsLoggerFrom creates a JavaScript logger from a logger that already carries any trace ID, such as a request logger.
+func newJsLoggerFrom(r *goja.Runtime, logger *zap.Logger, fields ...zap.Field) (goja.Value, error) {
+	l := &jsLogger{logger: logger.With(fields...)}
 	jsl, err := l.Constructor(r)
 	if err != nil {
 		return nil, err

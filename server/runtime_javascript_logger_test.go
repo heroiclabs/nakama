@@ -19,7 +19,11 @@ import (
 	"testing"
 
 	"github.com/dop251/goja"
+	"github.com/gofrs/uuid/v5"
+	"github.com/heroiclabs/nakama-common/api"
+	"github.com/heroiclabs/nakama-common/rtapi"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
@@ -194,4 +198,71 @@ l2.info('logger two')
 		zap.Field{Key: "logger", String: "l2", Type: zapcore.StringType})
 	assert.Contains(t, secondLog.Context,
 		zap.Field{Key: "n", Integer: 1, Type: zapcore.Int64Type})
+}
+
+// JavaScript hooks log through the request logger they are given, which already carries the trace ID and the request
+// fields, so their logs carry each of those exactly once.
+func TestJsHookLoggerUsesRequestLogger(t *testing.T) {
+	rt, _, err := runtimeWithModules(t, map[string]string{
+		"index.js": `
+function beforeChannelJoin(ctx, logger, nk, envelope) { logger.info('hook'); return envelope; }
+function afterChannelJoin(ctx, logger, nk, output, input) { logger.info('hook'); }
+function beforeGetAccount(ctx, logger, nk) { logger.info('hook'); }
+function afterGetAccount(ctx, logger, nk, account) { logger.info('hook'); }
+var InitModule = function(ctx, logger, nk, initializer) {
+	initializer.registerRtBefore("ChannelJoin", beforeChannelJoin);
+	initializer.registerRtAfter("ChannelJoin", afterChannelJoin);
+	initializer.registerBeforeGetAccount(beforeGetAccount);
+	initializer.registerAfterGetAccount(afterGetAccount);
+};
+`,
+	})
+	require.NoError(t, err)
+
+	const rtID = "*rtapi.envelope_channeljoin"
+	traceID := uuid.Must(uuid.NewV4()).String()
+	userID := uuid.Must(uuid.NewV4()).String()
+	sessionID := uuid.Must(uuid.NewV4()).String()
+	ctx := context.WithValue(context.Background(), ctxTraceId{}, traceID)
+	envelope := &rtapi.Envelope{Message: &rtapi.Envelope_ChannelJoin{ChannelJoin: &rtapi.ChannelJoin{Target: "room", Type: 1}}}
+
+	hooks := []struct {
+		name string
+		call func(logger *zap.Logger) error
+	}{
+		{"BeforeRt", func(logger *zap.Logger) error {
+			_, err := rt.BeforeRt(rtID)(ctx, logger, traceID, userID, "user", nil, 0, sessionID, "", "", "", envelope)
+			return err
+		}},
+		{"AfterRt", func(logger *zap.Logger) error {
+			return rt.AfterRt(rtID)(ctx, logger, traceID, userID, "user", nil, 0, sessionID, "", "", "", envelope, envelope)
+		}},
+		{"BeforeReq", func(logger *zap.Logger) error {
+			err, _ := rt.BeforeGetAccount()(ctx, logger, traceID, userID, "user", nil, 0, "", "")
+			return err
+		}},
+		{"AfterReq", func(logger *zap.Logger) error {
+			return rt.AfterGetAccount()(ctx, logger, traceID, userID, "user", nil, 0, "", "", &api.Account{User: &api.User{Id: userID}})
+		}},
+	}
+
+	for _, hook := range hooks {
+		t.Run(hook.name, func(t *testing.T) {
+			core, logs := observer.New(zap.InfoLevel)
+			// As built by the pipeline or an API handler: trace ID and request fields already attached.
+			requestLogger := zap.New(core).With(zap.String("trace_id", traceID), zap.String("request", "fields"))
+
+			require.NoError(t, hook.call(requestLogger))
+
+			entries := logs.FilterMessage("hook").All()
+			require.Len(t, entries, 1, "hook logs through the request logger")
+			fieldCount := make(map[string]int)
+			for _, field := range entries[0].Context {
+				fieldCount[field.Key]++
+			}
+			assert.Equal(t, 1, fieldCount["trace_id"], "trace_id fields")
+			assert.Equal(t, 1, fieldCount["request"], "request fields")
+			assert.Equal(t, 1, fieldCount["api_id"], "api_id fields")
+		})
+	}
 }
