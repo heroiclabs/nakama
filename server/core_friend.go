@@ -327,6 +327,7 @@ type friendsOfFriendsListCursor struct {
 
 func ListFriendsOfFriends(ctx context.Context, logger *zap.Logger, db *sql.DB, statusRegistry StatusRegistry, userID uuid.UUID, limit int, cursor string) (*api.FriendsOfFriendsList, error) {
 	var incomingCursor *friendsOfFriendsListCursor
+	var cursorSourceID, cursorDestinationID uuid.UUID
 	if cursor != "" {
 		cb, err := base64.URLEncoding.DecodeString(cursor)
 		if err != nil {
@@ -337,7 +338,10 @@ func ListFriendsOfFriends(ctx context.Context, logger *zap.Logger, db *sql.DB, s
 			return nil, runtime.ErrFriendInvalidCursor
 		}
 
-		if incomingCursor.SourceId == "" || incomingCursor.DestinationId == "" {
+		if cursorSourceID, err = uuid.FromString(incomingCursor.SourceId); err != nil {
+			return nil, runtime.ErrFriendInvalidCursor
+		}
+		if cursorDestinationID, err = uuid.FromString(incomingCursor.DestinationId); err != nil {
 			return nil, runtime.ErrFriendInvalidCursor
 		}
 	}
@@ -376,70 +380,62 @@ ORDER BY destination_id`
 	}
 
 	// Go over friends of friends
-	friendsOfFriends := make([]*friendOfFriend, 0)
-	userIds := make([]string, 0)
-	var outgoingCursor string
-friendLoop:
-	for _, f := range friends {
-		if incomingCursor != nil && f.String() != incomingCursor.SourceId {
-			continue
-		}
-		query = `SELECT source_id, destination_id
+	query = `SELECT source_id, destination_id
 FROM user_edge
-WHERE source_id = $1
+WHERE source_id = ANY($1::UUID[])
 AND destination_id != $2
-AND destination_id != ALL($3::UUID[])
-AND state = 0
-`
-		params := []any{f, userID, friends, limit + 1}
+AND destination_id != ALL($1::UUID[])
+AND state = 0`
+	params := []any{friends, userID, limit + 1}
+	if incomingCursor != nil {
+		query += " AND (source_id, destination_id) >= ($4, $5)"
+		params = append(params, cursorSourceID, cursorDestinationID)
+	}
+	query += " ORDER BY source_id, destination_id LIMIT $3"
 
-		if incomingCursor != nil {
-			query += " AND (source_id, destination_id) >= ($5, $6) "
-			params = append(params, incomingCursor.SourceId, incomingCursor.DestinationId)
-		}
+	rows, err := db.QueryContext(ctx, query, params...)
+	if err != nil {
+		logger.Error("Could not list friends of friends.", zap.Error(err))
+		return nil, err
+	}
 
-		query += "ORDER BY source_id, destination_id LIMIT $4"
-
-		rows, err := db.QueryContext(ctx, query, params...)
-		if err != nil {
-			logger.Error("Could not list friends of friends.", zap.Error(err))
-			return nil, err
-		}
-
-		for rows.Next() {
-			var sourceId, destinationId uuid.UUID
-			if err = rows.Scan(&sourceId, &destinationId); err != nil {
-				_ = rows.Close()
-				logger.Error("Error scanning friends.", zap.Error(err))
-				return nil, err
-			}
-
-			if len(friendsOfFriends) >= limit {
-				_ = rows.Close()
-				cursorBuf := new(bytes.Buffer)
-				if err := gob.NewEncoder(cursorBuf).Encode(&friendsOfFriendsListCursor{
-					SourceId:      sourceId.String(),
-					DestinationId: destinationId.String(),
-				}); err != nil {
-					logger.Error("Error creating friends of friends list cursor", zap.Error(err))
-					return nil, err
-				}
-				outgoingCursor = base64.URLEncoding.EncodeToString(cursorBuf.Bytes())
-				break friendLoop
-			}
-
-			friendsOfFriends = append(friendsOfFriends, &friendOfFriend{
-				Referrer: &sourceId,
-				UserID:   &destinationId,
-			})
-			userIds = append(userIds, destinationId.String())
-		}
-		_ = rows.Close()
-		if err := rows.Err(); err != nil {
+	friendsOfFriends := make([]*friendOfFriend, 0, limit)
+	userIds := make([]string, 0, limit)
+	var outgoingCursor string
+	for rows.Next() {
+		var sourceId, destinationId uuid.UUID
+		if err = rows.Scan(&sourceId, &destinationId); err != nil {
+			_ = rows.Close()
 			logger.Error("Error scanning friends.", zap.Error(err))
 			return nil, err
 		}
+
+		if len(friendsOfFriends) >= limit {
+			cursorBuf := new(bytes.Buffer)
+			if err := gob.NewEncoder(cursorBuf).Encode(&friendsOfFriendsListCursor{
+				SourceId:      sourceId.String(),
+				DestinationId: destinationId.String(),
+			}); err != nil {
+				_ = rows.Close()
+				logger.Error("Error creating friends of friends list cursor", zap.Error(err))
+				return nil, err
+			}
+			outgoingCursor = base64.URLEncoding.EncodeToString(cursorBuf.Bytes())
+			break
+		}
+
+		friendsOfFriends = append(friendsOfFriends, &friendOfFriend{
+			Referrer: &sourceId,
+			UserID:   &destinationId,
+		})
+		userIds = append(userIds, destinationId.String())
 	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		logger.Error("Error scanning friends.", zap.Error(err))
+		return nil, err
+	}
+	_ = rows.Close()
 
 	if len(userIds) == 0 {
 		// return early if friends have no other friends

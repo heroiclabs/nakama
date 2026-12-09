@@ -59,6 +59,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Fix potential race condition in fetching an individual leaderboard rank.
 - Fix potential duplicate presence leaves passed to authoritative match handlers.
 - Ensure invalid match label updates are dropped as early as possible to avoid more processing.
+- Fix friends of friends pagination order and consistency.
 
 ## [3.42.0] - 2026-11-03
 ### Added
