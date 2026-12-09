@@ -170,7 +170,13 @@ github.com/kamstrup/intmap
 # github.com/klauspost/compress v1.20.3
 ## explicit; go 1.25
 github.com/klauspost/compress
+github.com/klauspost/compress/flate
 github.com/klauspost/compress/fse
+github.com/klauspost/compress/gzhttp
+github.com/klauspost/compress/gzhttp/writer
+github.com/klauspost/compress/gzhttp/writer/gzkp
+github.com/klauspost/compress/gzhttp/writer/zstdkp
+github.com/klauspost/compress/gzip
 github.com/klauspost/compress/huff0
 github.com/klauspost/compress/internal/cpuinfo
 github.com/klauspost/compress/internal/le
@@ -225,6 +231,10 @@ github.com/twmb/murmur3
 github.com/uber-go/tally/v4
 github.com/uber-go/tally/v4/internal/identity
 github.com/uber-go/tally/v4/prometheus
+# github.com/xi2/httpgzip v0.0.0-20190509075255-932ab5e254ae
+## explicit
+github.com/xi2/httpgzip
+github.com/xi2/httpgzip/internal/gzip
 # go.uber.org/atomic v1.12.0
 ## explicit; go 1.18
 go.uber.org/atomic
