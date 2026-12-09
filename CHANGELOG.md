@@ -48,6 +48,9 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Real-time message processing, including hooks and RPC functions, is now cancelled when the client's connection times out or fails, rather than continuing for a client that has gone.
 - JavaScript runtime functions now stop running when their context is cancelled or times out, rather than only failing their next Nakama API call.
 - Real-time RPC functions now receive the request trace ID in their context, for consistent log correlation.
+- Fix potential race condition in fetching an individual leaderboard rank.
+- Fix potential duplicate presence leaves passed to authoritative match handlers.
+- Ensure invalid match label updates are dropped as early as possible to avoid more processing.
 
 ## [3.42.0] - 2026-11-03
 ### Added

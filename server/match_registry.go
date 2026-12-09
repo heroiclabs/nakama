@@ -215,6 +215,7 @@ func (r *LocalMatchRegistry) processLabelUpdates(batch *index.Batch) {
 		doc, err := MapMatchIndexEntry(id, op)
 		if err != nil {
 			r.logger.Error("error mapping match index entry to doc: %v", zap.Error(err))
+			continue
 		}
 		batch.Update(bluge.Identifier(id), doc)
 	}

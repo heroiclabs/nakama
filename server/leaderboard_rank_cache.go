@@ -251,7 +251,9 @@ func (l *LocalLeaderboardRankCache) GetDataByRank(leaderboardId string, expiryUn
 		return uuid.Nil, 0, 0, fmt.Errorf("rank cache for leaderboard %q with expiry %d not found", leaderboardId, expiryUnix)
 	}
 
+	rankCache.RLock()
 	recordData := rankCache.cache.GetElementByRank(int(rank))
+	rankCache.RUnlock()
 	if recordData == nil {
 		return uuid.Nil, 0, 0, fmt.Errorf("rank entry %d not found for leaderboard %q with expiry %d", rank, leaderboardId, expiryUnix)
 	}
