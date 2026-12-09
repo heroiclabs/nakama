@@ -15,8 +15,6 @@
 package server
 
 import (
-	"compress/flate"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"database/sql"
@@ -241,18 +239,19 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	// Enable stats recording on all request paths except:
 	// "/" is not tracked at all.
 	// "/ws" implements its own separate tracking.
-	//handlerWithStats := &ochttp.Handler{
-	//	Handler:          grpcGatewayMux,
-	//	IsPublicEndpoint: true,
-	//}
 
 	// Default to passing request to GRPC Gateway.
 	// Enable max size check on requests coming arriving the gateway.
 	// Enable compression on responses sent by the gateway.
 	// Enable decompression on requests received by the gateway.
-	handlerWithCompressDecompressRequest := gzipWrapper(grpcGatewayMux)
 	maxMessageSizeBytes := config.GetSocket().MaxRequestSizeBytes
-	handlerWithMaxBody := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handlerWithMaxBodyPostDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Check max body size after decompressing incoming request body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
+		grpcGatewayMux.ServeHTTP(w, r)
+	})
+	handlerWithCompressDecompressRequest := gzipWrapper(handlerWithMaxBodyPostDecompression)
+	handlerWithMaxBodyPreDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Check max body size before decompressing incoming request body.
 		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
 		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
@@ -266,7 +265,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		w.Header().Add("Cache-Control", "no-store, no-cache, must-revalidate")
 
 		// Allow GRPC Gateway to handle the request.
-		handlerWithMaxBody.ServeHTTP(w, r)
+		handlerWithMaxBodyPreDecompression.ServeHTTP(w, r)
 	})
 
 	// Enable CORS on all requests.
@@ -522,25 +521,6 @@ func parseToken(hmacSecretByte []byte, tokenString string) (userID uuid.UUID, us
 		return
 	}
 	return userID, claims.Username, claims.Vars, claims.ExpiresAt, claims.TokenId, claims.IssuedAt, true
-}
-
-func decompressHandler(logger *zap.Logger, h http.Handler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("Content-Encoding") {
-		case "gzip":
-			gr, err := gzip.NewReader(r.Body)
-			if err != nil {
-				logger.Debug("Error processing gzip request body, attempting to read uncompressed", zap.Error(err))
-				break
-			}
-			r.Body = gr
-		case "deflate":
-			r.Body = flate.NewReader(r.Body)
-		default:
-			// No request compression.
-		}
-		h.ServeHTTP(w, r)
-	}
 }
 
 func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx context.Context) (string, string) {

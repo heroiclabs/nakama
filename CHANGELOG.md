@@ -6,6 +6,9 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 [Unreleased]
 ### Added
 - Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.
+- New `socket.response_compression_min_bytes` config option for client API minimum response size before compression is attempted.
+- New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted.
+- Add support for `zstd` compression method for responses from both the client and console APIs.
 
 ### Changed
 - The HTTP API and console gateways call their gRPC services in-process instead of over a loopback connection.
@@ -19,6 +22,10 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Accept Google `google_auth.credentials_json` without `redirect_uris`, as downloaded for Play Games server-side access.
 - Real-time socket connections now use the `coder/websocket` library, with fewer allocations per message and no locking shared between socket reads and writes.
 - Client IP detection now treats the connected peer as the last hop for every request type, applying `socket.proxy_count` consistently. Deployments behind a load balancer that adds `X-Forwarded-For` need `socket.proxy_count` of at least 1, the default. Proxies on the same host connecting over loopback are not counted, so `socket.proxy_count` should not be increased for them.
+- More efficient request and response compression implementation on both client and console APIs.
+- Drop support for unused legacy `deflate` compression method.
+- Request bodies carrying a `gzip` compression header no longer fall back to a plain read if decompression fails.
+- Compressed request bodies are now limited to the configured maximum request size after decompression, not only before.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.

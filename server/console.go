@@ -348,9 +348,14 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 	// Enable max size check on requests coming arriving the gateway.
 	// Enable compression on responses sent by the gateway.
 	// Enable decompression on requests received by the gateway.
-	handlerWithCompressDecompressRequest := gzipWrapper(grpcGateway)
 	maxMessageSizeBytes := config.GetConsole().MaxMessageSizeBytes
-	handlerWithMaxBody := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handlerWithMaxBodyPostDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Check max body size after decompressing incoming request body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
+		grpcGateway.ServeHTTP(w, r)
+	})
+	handlerWithCompressDecompressRequest := gzipWrapper(handlerWithMaxBodyPostDecompression)
+	handlerWithMaxBodyPreDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Check max body size before decompressing incoming request body.
 		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
 		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
@@ -361,7 +366,7 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 		r.Header.Set("Grpc-Timeout", gatewayContextTimeoutMs)
 
 		// Allow GRPC Gateway to handle the request.
-		handlerWithMaxBody.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTraceId{}, uuid.Must(uuid.NewV4()).String())))
+		handlerWithMaxBodyPreDecompression.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTraceId{}, uuid.Must(uuid.NewV4()).String())))
 	})
 	if err := registerDashboardHandlers(logger, grpcGatewayRouter); err != nil {
 		startupLogger.Fatal("Console dashboard registration failed", zap.Error(err))
