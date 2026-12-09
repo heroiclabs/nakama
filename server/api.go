@@ -23,7 +23,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -40,6 +39,7 @@ import (
 	"github.com/heroiclabs/nakama/v3/apigrpc"
 	"github.com/heroiclabs/nakama/v3/internal/ctxkeys"
 	"github.com/heroiclabs/nakama/v3/social"
+	"github.com/klauspost/compress/gzhttp"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -95,6 +95,11 @@ type ApiServer struct {
 }
 
 func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, config Config, version string, socialClient *social.Client, storageIndex StorageIndex, leaderboardCache LeaderboardCache, leaderboardRankCache LeaderboardRankCache, sessionRegistry SessionRegistry, sessionCache SessionCache, statusRegistry StatusRegistry, matchRegistry MatchRegistry, partyRegistry PartyRegistry, matchmaker Matchmaker, tracker Tracker, router MessageRouter, streamManager StreamManager, metrics Metrics, pipeline *Pipeline, runtime *Runtime) *ApiServer {
+	gzipWrapper, err := gzhttp.NewWrapper(gzhttp.MinSize(config.GetSocket().ResponseCompressionMinBytes), gzhttp.AllowCompressedRequests(true))
+	if err != nil {
+		logger.Fatal("Failed to create gzip handler", zap.Error(err))
+	}
+
 	var gatewayContextTimeoutMs string
 	if config.GetSocket().IdleTimeoutMs > 500 {
 		// Ensure the GRPC Gateway timeout is just under the idle timeout (if possible) to ensure it has priority.
@@ -245,13 +250,12 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	// Enable max size check on requests coming arriving the gateway.
 	// Enable compression on responses sent by the gateway.
 	// Enable decompression on requests received by the gateway.
-	handlerWithDecompressRequest := decompressHandler(logger, grpcGatewayMux)
-	handlerWithCompressResponse := compressHandler(handlerWithDecompressRequest)
+	handlerWithCompressDecompressRequest := gzipWrapper(grpcGatewayMux)
 	maxMessageSizeBytes := config.GetSocket().MaxRequestSizeBytes
 	handlerWithMaxBody := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Check max body size before decompressing incoming request body.
 		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
-		handlerWithCompressResponse.ServeHTTP(w, r)
+		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
 	})
 	grpcGatewayRouter.NewRoute().HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Ensure some request headers have required values.
@@ -518,106 +522,6 @@ func parseToken(hmacSecretByte []byte, tokenString string) (userID uuid.UUID, us
 		return
 	}
 	return userID, claims.Username, claims.Vars, claims.ExpiresAt, claims.TokenId, claims.IssuedAt, true
-}
-
-func compressHandler(h http.Handler) http.Handler {
-	const (
-		gzipEncoding  = "gzip"
-		flateEncoding = "deflate"
-	)
-
-	gzipPool := &sync.Pool{
-		New: func() any {
-			w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
-			return w
-		},
-	}
-	flatePool := &sync.Pool{
-		New: func() any {
-			w, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-			return w
-		},
-	}
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Add("Vary", "Accept-Encoding")
-
-		var encoding string
-		for enc := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
-			enc = strings.TrimSpace(enc)
-			if enc == gzipEncoding || enc == flateEncoding {
-				encoding = enc
-				break
-			}
-		}
-		if encoding == "" || r.Header.Get("Upgrade") != "" {
-			h.ServeHTTP(w, r)
-			return
-		}
-
-		var encWriter compressEncoder
-		if encoding == gzipEncoding {
-			gz := gzipPool.Get().(*gzip.Writer)
-			gz.Reset(w)
-			defer func() {
-				_ = gz.Close()
-				gz.Reset(io.Discard)
-				gzipPool.Put(gz)
-			}()
-			encWriter = gz
-		} else {
-			fl := flatePool.Get().(*flate.Writer)
-			fl.Reset(w)
-			defer func() {
-				_ = fl.Close()
-				fl.Reset(io.Discard)
-				flatePool.Put(fl)
-			}()
-			encWriter = fl
-		}
-
-		w.Header().Set("Content-Encoding", encoding)
-		r.Header.Del("Accept-Encoding")
-
-		h.ServeHTTP(&compressResponseWriter{w: w, enc: encWriter}, r)
-	})
-}
-
-type compressEncoder interface {
-	io.Writer
-	Flush() error
-}
-
-type compressResponseWriter struct {
-	w   http.ResponseWriter
-	enc compressEncoder
-}
-
-func (c *compressResponseWriter) Header() http.Header { return c.w.Header() }
-
-func (c *compressResponseWriter) WriteHeader(code int) {
-	c.w.Header().Del("Content-Length")
-	c.w.WriteHeader(code)
-}
-
-func (c *compressResponseWriter) Write(b []byte) (int, error) {
-	h := c.w.Header()
-	if h.Get("Content-Type") == "" {
-		h.Set("Content-Type", http.DetectContentType(b))
-	}
-	h.Del("Content-Length")
-	return c.enc.Write(b)
-}
-
-func (c *compressResponseWriter) ReadFrom(r io.Reader) (int64, error) {
-	return io.Copy(c.enc, r)
-}
-
-func (c *compressResponseWriter) Flush() {
-	_ = c.enc.Flush()
-	if f, ok := c.w.(http.Flusher); ok {
-		f.Flush()
-	}
 }
 
 func decompressHandler(logger *zap.Logger, h http.Handler) http.HandlerFunc {
