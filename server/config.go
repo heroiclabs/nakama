@@ -404,11 +404,11 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	if l := len(c.GetSocket().ResponseHeaders); l > 0 {
 		c.GetSocket().Headers = make(map[string]string, l)
 		for _, header := range c.GetSocket().ResponseHeaders {
-			parts := strings.SplitN(header, "=", 2)
-			if len(parts) != 2 {
+			k, v, valid := strings.Cut(header, "=")
+			if !valid {
 				logger.Fatal("Response headers configuration invalid, format must be 'key=value'", zap.String("param", "socket.response_headers"))
 			}
-			c.GetSocket().Headers[parts[0]] = parts[1]
+			c.GetSocket().Headers[k] = v
 		}
 	}
 
@@ -470,16 +470,12 @@ func convertRuntimeEnv(logger *zap.Logger, existingEnv map[string]string, mergeE
 	maps.Copy(envMap, existingEnv)
 
 	for _, e := range mergeEnv {
-		if !strings.Contains(e, "=") {
+		// The value can contain the character "=" many times over. Empty values are acceptable.
+		k, v, found := strings.Cut(e, "=")
+		if !found {
 			logger.Fatal("Invalid runtime environment value.", zap.String("value", e))
 		}
-
-		kv := strings.SplitN(e, "=", 2) // the value can contain the character "=" many times over.
-		if len(kv) == 1 {
-			envMap[kv[0]] = ""
-		} else if len(kv) == 2 {
-			envMap[kv[0]] = kv[1]
-		}
+		envMap[k] = v
 	}
 	return envMap
 }

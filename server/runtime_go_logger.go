@@ -41,9 +41,9 @@ func (l *RuntimeGoLogger) getFileLine() zap.Field {
 	if !ok {
 		return zap.Skip()
 	}
-	filenameSplit := strings.SplitN(filename, "@", 2)
-	if len(filenameSplit) >= 2 {
-		filename = filenameSplit[1]
+	_, split, found := strings.Cut(filename, "@")
+	if found {
+		filename = split
 	}
 	return zap.String("source", fmt.Sprintf("%v:%v", filename, line))
 }

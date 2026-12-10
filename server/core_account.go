@@ -95,14 +95,14 @@ WHERE u.id = $1`
 	devices := make([]*api.AccountDevice, 0, len(deviceIDs))
 	providers := make([]*api.AccountProviderIdentity, 0, len(deviceIDs))
 	for _, deviceID := range deviceIDs {
-		// Guaranteed to be at least 2 due to the concatenation done in the query.
-		split := strings.SplitN(deviceID, "|", 2)
-		if split[0] == "" {
-			devices = append(devices, &api.AccountDevice{Id: split[1]})
+		// Guaranteed to contain "|" due to the concatenation done in the query.
+		provider, id, _ := strings.Cut(deviceID, "|")
+		if provider == "" {
+			devices = append(devices, &api.AccountDevice{Id: id})
 		} else {
 			providers = append(providers, &api.AccountProviderIdentity{
-				Provider:       split[0],
-				ProviderUserId: split[1],
+				Provider:       provider,
+				ProviderUserId: id,
 			})
 		}
 	}
@@ -218,14 +218,14 @@ FROM users u`
 		devices := make([]*api.AccountDevice, 0, len(deviceIDs))
 		providers := make([]*api.AccountProviderIdentity, 0, len(deviceIDs))
 		for _, deviceID := range deviceIDs {
-			// Guaranteed to be at least 2 due to the concatenation done in the query.
-			split := strings.SplitN(deviceID, "|", 2)
-			if split[0] == "" {
-				devices = append(devices, &api.AccountDevice{Id: split[1]})
+			// Guaranteed to contain "|" due to the concatenation done in the query.
+			provider, id, _ := strings.Cut(deviceID, "|")
+			if provider == "" {
+				devices = append(devices, &api.AccountDevice{Id: id})
 			} else {
 				providers = append(providers, &api.AccountProviderIdentity{
-					Provider:       split[0],
-					ProviderUserId: split[1],
+					Provider:       provider,
+					ProviderUserId: id,
 				})
 			}
 		}
@@ -746,14 +746,14 @@ WHERE u.id = $1`
 		devices := make([]*api.AccountDevice, 0, len(deviceIDs))
 		providers := make([]*api.AccountProviderIdentity, 0, len(deviceIDs))
 		for _, deviceID := range deviceIDs {
-			// Guaranteed to be at least 2 due to the concatenation done in the query.
-			split := strings.SplitN(deviceID, "|", 2)
-			if split[0] == "" {
-				devices = append(devices, &api.AccountDevice{Id: split[1]})
+			// Guaranteed to contain "|" due to the concatenation done in the query.
+			provider, id, _ := strings.Cut(deviceID, "|")
+			if provider == "" {
+				devices = append(devices, &api.AccountDevice{Id: id})
 			} else {
 				providers = append(providers, &api.AccountProviderIdentity{
-					Provider:       split[0],
-					ProviderUserId: split[1],
+					Provider:       provider,
+					ProviderUserId: id,
 				})
 			}
 		}

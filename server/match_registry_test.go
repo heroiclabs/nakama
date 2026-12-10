@@ -474,9 +474,9 @@ func TestMatchRegistryAuthoritativeMatchAndListMatchesWithQueryingAndBoost(t *te
 }
 
 func matchUUIDFromString(matchIDString string) (uuid.UUID, error) {
-	matchIDComponents := strings.SplitN(matchIDString, ".", 2)
-	if len(matchIDComponents) != 2 {
+	matchIDStr, _, valid := strings.Cut(matchIDString, ".")
+	if !valid {
 		return uuid.Nil, fmt.Errorf("error splitting uuui.host")
 	}
-	return uuid.FromString(matchIDComponents[0])
+	return uuid.FromString(matchIDStr)
 }

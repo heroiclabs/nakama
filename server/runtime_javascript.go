@@ -2198,11 +2198,11 @@ func (rp *RuntimeProviderJS) MatchmakerMatched(ctx context.Context, entries []*M
 
 	retString, ok := retValue.(string)
 	if ok {
-		matchIDComponents := strings.SplitN(retString, ".", 2)
-		if len(matchIDComponents) != 2 {
+		matchID, _, valid := strings.Cut(retString, ".")
+		if !valid {
 			return "", false, errors.New("Invalid return value from runtime Matchmaker Matched hook, not a valid match ID.")
 		}
-		_, err = uuid.FromString(matchIDComponents[0])
+		_, err = uuid.FromString(matchID)
 		if err != nil {
 			return "", false, errors.New("Invalid return value from runtime Matchmaker Matched hook, not a valid match ID.")
 		}
