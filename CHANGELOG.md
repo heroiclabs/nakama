@@ -27,6 +27,13 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Request bodies carrying a `gzip` compression header no longer fall back to a plain read if decompression fails.
 - Compressed request bodies are now limited to the configured maximum request size after decompression, not only before.
 - Storage operations now return acknowledgements in the same order as the operations performed.
+- Re-enable console login lockout by client IP, based on the IP determined by `socket.proxy_count`. IPv6 clients are grouped by /64 network.
+- Console account lockouts no longer apply to addresses the account has previously logged in from successfully.
+- Repeated console account lockouts now double in length, from 1 minute up to 1 hour. They return to 1 minute after a successful login through the console login page, or after a day without lockouts.
+- A successful console login now clears earlier failed attempts from its IP address.
+- Console lockouts from Basic authentication are now logged as structured `Console account locked.` and `Console IP locked.` messages, replacing `Console admin account locked until ...` and `Console admin IP locked until ...`.
+- Console lockouts are now logged once when they start, and failed attempts during a lockout no longer extend it. A failed attempt that starts both an account and an IP lockout now logs both.
+- The console admin password is now compared in constant time.
 - Build with Go 1.27.5.
 
 ### Fixed
@@ -64,6 +71,9 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - JavaScript/TypeScript runtime log lines no longer sometimes include the request trace ID more than once.
 - Fix banning multiple users from a group in one call only banning the first user, while removing the others from the group.
 - Custom console HTTP handlers now accept console session tokens, not only Basic authentication.
+- Console logins now count failed MFA codes towards account lockout.
+- Console `/debug/pprof` routes, and routes registered with `registerConsoleRouter`, are now subject to console login lockouts.
+- Console Basic authentication attempts with an unknown username now count towards the IP lockout.
 
 ## [3.42.0] - 2026-11-03
 ### Added

@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"context"
 	"crypto"
+	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -248,18 +250,19 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 	}
 
 	// pprof routes
-	grpcGatewayRouter.Handle("/debug/pprof/", adminBasicAuth(config.GetConsole())(http.HandlerFunc(pprof.Index)))
-	grpcGatewayRouter.Handle("/debug/pprof/cmdline", adminBasicAuth(config.GetConsole())(http.HandlerFunc(pprof.Cmdline)))
-	grpcGatewayRouter.Handle("/debug/pprof/profile", adminBasicAuth(config.GetConsole())(http.HandlerFunc(pprof.Profile)))
-	grpcGatewayRouter.Handle("/debug/pprof/profile_js", adminBasicAuth(config.GetConsole())(http.HandlerFunc(ProfileGoja)))
-	grpcGatewayRouter.Handle("/debug/pprof/symbol", adminBasicAuth(config.GetConsole())(http.HandlerFunc(pprof.Symbol)))
-	grpcGatewayRouter.Handle("/debug/pprof/trace", adminBasicAuth(config.GetConsole())(http.HandlerFunc(pprof.Trace)))
+	basicAuth := adminBasicAuth(logger, config, loginAttemptCache)
+	grpcGatewayRouter.Handle("/debug/pprof/", basicAuth(http.HandlerFunc(pprof.Index)))
+	grpcGatewayRouter.Handle("/debug/pprof/cmdline", basicAuth(http.HandlerFunc(pprof.Cmdline)))
+	grpcGatewayRouter.Handle("/debug/pprof/profile", basicAuth(http.HandlerFunc(pprof.Profile)))
+	grpcGatewayRouter.Handle("/debug/pprof/profile_js", basicAuth(http.HandlerFunc(ProfileGoja)))
+	grpcGatewayRouter.Handle("/debug/pprof/symbol", basicAuth(http.HandlerFunc(pprof.Symbol)))
+	grpcGatewayRouter.Handle("/debug/pprof/trace", basicAuth(http.HandlerFunc(pprof.Trace)))
 	if registerConsoleRouter != nil {
 		subrouter := grpcGatewayRouter.NewRoute().Subrouter()
-		subrouter.Use(adminBasicAuth(config.GetConsole()))
+		subrouter.Use(basicAuth)
 		registerConsoleRouter(subrouter)
 	}
-	grpcGatewayRouter.Handle("/debug/pprof/{profile}", adminBasicAuth(config.GetConsole())(http.HandlerFunc(pprof.Index)))
+	grpcGatewayRouter.Handle("/debug/pprof/{profile}", basicAuth(http.HandlerFunc(pprof.Index)))
 
 	customHttpAuthFunc := func(path string, methods []string, handler func(http.ResponseWriter, *http.Request)) func(http.ResponseWriter, *http.Request) {
 		var method string
@@ -598,28 +601,21 @@ func checkAuth(ctx context.Context, logger *zap.Logger, config Config, auth, pat
 			return ctx, status.Error(codes.Unauthenticated, "Console authentication invalid.")
 		}
 		if username == config.GetConsole().Username {
-			if password != config.GetConsole().Password {
+			if !consoleAdminPasswordMatches(config.GetConsole(), password) {
 				// Admin password does not match.
-				lockout, until := loginAttemptCache.Add(config.GetConsole().Username, ip)
-				switch lockout {
-				case LockoutTypeAccount:
-					logger.Info(fmt.Sprintf("Console admin account locked until %v.", until))
-				case LockoutTypeIp:
-					logger.Info(fmt.Sprintf("Console admin IP locked until %v.", until))
-				case LockoutTypeNone:
-					fallthrough
-				default:
-					// No lockout.
-				}
+				recordConsoleLoginFailure(logger, loginAttemptCache, username, ip)
 				return ctx, status.Error(codes.Unauthenticated, "Console authentication invalid.")
 			}
 		} else {
+			// Unknown username, counted against the client IP only.
+			recordConsoleLoginFailure(logger, loginAttemptCache, "", ip)
 			return ctx, status.Error(codes.Unauthenticated, "Console authentication invalid.")
 		}
 
 		ctx = context.WithValue(ctx, ctxConsoleUserAclKey{}, acl.Admin())
 		ctx = context.WithValue(ctx, ctxConsoleUsernameKey{}, username)
 		ctx = context.WithValue(ctx, ctxConsoleEmailKey{}, "")
+		loginAttemptCache.RecordSuccessfulIp(username, ip)
 		// Basic authentication successful.
 		return ctx, nil
 	} else if strings.HasPrefix(auth, bearerPrefix) {
@@ -687,28 +683,21 @@ func checkAuthCustom(r *http.Request, logger *zap.Logger, config Config, auth, m
 			return r, false, http.StatusUnauthorized, `{"error":"Console authentication invalid.","message":"Console authentication invalid.","code":16}`
 		}
 		if username == config.GetConsole().Username {
-			if password != config.GetConsole().Password {
+			if !consoleAdminPasswordMatches(config.GetConsole(), password) {
 				// Admin password does not match.
-				lockout, until := loginAttemptCache.Add(config.GetConsole().Username, ip)
-				switch lockout {
-				case LockoutTypeAccount:
-					logger.Info(fmt.Sprintf("Console admin account locked until %v.", until))
-				case LockoutTypeIp:
-					logger.Info(fmt.Sprintf("Console admin IP locked until %v.", until))
-				case LockoutTypeNone:
-					fallthrough
-				default:
-					// No lockout.
-				}
+				recordConsoleLoginFailure(logger, loginAttemptCache, username, ip)
 				return r, false, http.StatusUnauthorized, `{"error":"Console authentication invalid.","message":"Console authentication invalid.","code":16}`
 			}
 		} else {
+			// Unknown username, counted against the client IP only.
+			recordConsoleLoginFailure(logger, loginAttemptCache, "", ip)
 			return r, false, http.StatusUnauthorized, `{"error":"Console authentication invalid.","message":"Console authentication invalid.","code":16}`
 		}
 
 		ctx := context.WithValue(r.Context(), ctxConsoleUserAclKey{}, acl.Admin())
 		ctx = context.WithValue(ctx, ctxConsoleUsernameKey{}, username)
 		ctx = context.WithValue(ctx, ctxConsoleEmailKey{}, "")
+		loginAttemptCache.RecordSuccessfulIp(username, ip)
 		// Basic authentication successful.
 		return r.WithContext(ctx), true, 0, ""
 	} else if strings.HasPrefix(auth, bearerPrefix) {
@@ -761,7 +750,10 @@ func checkAuthCustom(r *http.Request, logger *zap.Logger, config Config, auth, m
 	return r, false, http.StatusUnauthorized, `{"error":"Console authentication required.","message":"Console authentication required.","code":16}`
 }
 
-func adminBasicAuth(config *ConsoleConfig) func(h http.Handler) http.Handler {
+// adminBasicAuth allows only requests with the console admin's Basic authentication credentials, subject to the same
+// login lockouts as other console logins.
+func adminBasicAuth(logger *zap.Logger, config Config, loginAttemptCache LoginAttemptCache) func(h http.Handler) http.Handler {
+	consoleConfig := config.GetConsole()
 	return func(h http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			auth := r.Header.Get("authorization")
@@ -776,12 +768,33 @@ func adminBasicAuth(config *ConsoleConfig) func(h http.Handler) http.Handler {
 				return
 			}
 
-			if username != config.Username || password != config.Password {
+			ip, _ := extractClientAddressFromRequest(logger, config, r)
+			if !loginAttemptCache.Allow(username, ip) {
 				w.WriteHeader(403)
 				return
 			}
+			if username != consoleConfig.Username {
+				// Unknown username, counted against the client IP only.
+				recordConsoleLoginFailure(logger, loginAttemptCache, "", ip)
+				w.WriteHeader(403)
+				return
+			}
+			if !consoleAdminPasswordMatches(consoleConfig, password) {
+				recordConsoleLoginFailure(logger, loginAttemptCache, username, ip)
+				w.WriteHeader(403)
+				return
+			}
+			loginAttemptCache.RecordSuccessfulIp(username, ip)
 
 			h.ServeHTTP(w, r)
 		})
 	}
+}
+
+// consoleAdminPasswordMatches reports whether password is the configured console admin password. It compares digests
+// in constant time, so response timing reveals neither the password nor its length.
+func consoleAdminPasswordMatches(config *ConsoleConfig, password string) bool {
+	given := sha256.Sum256([]byte(password))
+	expected := sha256.Sum256([]byte(config.Password))
+	return subtle.ConstantTimeCompare(given[:], expected[:]) == 1
 }
