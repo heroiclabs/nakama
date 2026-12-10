@@ -506,9 +506,9 @@ func parseBearerAuth(hmacSecretByte []byte, auth string) (userID uuid.UUID, user
 }
 
 func parseToken(hmacSecretByte []byte, tokenString string) (userID uuid.UUID, username string, vars map[string]string, exp int64, tokenId string, issuedAt int64, ok bool) {
-	jwtToken, err := jwt.ParseWithClaims(tokenString, &SessionTokenClaims{}, func(token *jwt.Token) (any, error) {
+	jwtToken, err := jwtParserWithRestrictions.ParseWithClaims(tokenString, &SessionTokenClaims{}, func(token *jwt.Token) (any, error) {
 		return hmacSecretByte, nil
-	}, jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{"HS256"}))
+	})
 	if err != nil {
 		return
 	}

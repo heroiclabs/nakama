@@ -625,7 +625,7 @@ func checkAuth(ctx context.Context, logger *zap.Logger, config Config, auth, pat
 	} else if strings.HasPrefix(auth, bearerPrefix) {
 		// Bearer token authentication.
 		tokenStr := auth[len(bearerPrefix):]
-		token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (any, error) {
+		token, err := jwtParser.Parse(tokenStr, func(token *jwt.Token) (any, error) {
 			if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
 				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 			}
@@ -714,7 +714,7 @@ func checkAuthCustom(r *http.Request, logger *zap.Logger, config Config, auth, m
 	} else if strings.HasPrefix(auth, bearerPrefix) {
 		// Bearer token authentication.
 		tokenStr := auth[len(bearerPrefix):]
-		token, err := jwt.Parse(tokenStr, func(token *jwt.Token) (any, error) {
+		token, err := jwtParser.Parse(tokenStr, func(token *jwt.Token) (any, error) {
 			if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
 				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 			}
