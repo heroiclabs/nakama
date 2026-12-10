@@ -63,6 +63,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Fix friends of friends pagination order and consistency.
 - JavaScript/TypeScript runtime log lines no longer sometimes include the request trace ID more than once.
 - Fix banning multiple users from a group in one call only banning the first user, while removing the others from the group.
+- Custom console HTTP handlers now accept console session tokens, not only Basic authentication.
 
 ## [3.42.0] - 2026-11-03
 ### Added

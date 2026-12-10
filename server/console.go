@@ -267,7 +267,7 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 			method = methods[0]
 		}
 		return func(w http.ResponseWriter, r *http.Request) {
-			r, success, code, message := checkAuthCustom(r, logger, config, r.Header.Get("Authorization"), method, path, sessionCache, loginAttemptCache)
+			r, success, code, message := checkAuthCustom(r, logger, config, r.Header.Get("Authorization"), method, path, consoleSessionCache, loginAttemptCache)
 			if !success {
 				w.Header().Set("content-type", "application/json")
 				w.WriteHeader(code)
