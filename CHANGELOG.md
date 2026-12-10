@@ -61,6 +61,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Ensure invalid match label updates are dropped as early as possible to avoid more processing.
 - Fix friends of friends pagination order and consistency.
 - JavaScript/TypeScript runtime log lines no longer sometimes include the request trace ID more than once.
+- Fix banning multiple users from a group in one call only banning the first user, while removing the others from the group.
 
 ## [3.42.0] - 2026-11-03
 ### Added

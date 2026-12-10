@@ -809,9 +809,10 @@ func BanGroupUsers(ctx context.Context, logger *zap.Logger, db *sql.DB, tracker 
 		// If the transaction is retried ensure we wipe any messages that may have been prepared by previous attempts.
 		messages = make([]*api.ChannelMessage, 0, len(userIDs))
 		// Position to use for new banned edges.
-		position := time.Now().UTC().UnixNano()
+		// Add to it for every ban to have a unique position.
+		positionBase := time.Now().UTC().UnixNano()
 
-		for _, uid := range userIDs {
+		for i, uid := range userIDs {
 			// Shouldn't ban self.
 			if uid == caller {
 				continue
@@ -869,7 +870,7 @@ RETURNING state`
 INSERT INTO group_edge (position, state, source_id, destination_id) VALUES ($1, $2, $3, $4)
 ON CONFLICT (source_id, state, position) DO
 UPDATE SET state = $2, update_time = now()`
-			_, err := tx.ExecContext(ctx, query, position, BANNED_CODE, groupID, uid)
+			_, err := tx.ExecContext(ctx, query, positionBase+int64(i), BANNED_CODE, groupID, uid)
 			if err != nil {
 				logger.Debug("Could not add banned relationship in group_edge.", zap.Error(err), zap.String("group_id", groupID.String()), zap.String("user_id", uid.String()))
 				return err
