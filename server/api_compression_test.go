@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/klauspost/compress/gzhttp"
 	"github.com/xi2/httpgzip"
 )
 
@@ -34,27 +35,26 @@ func (*compressionBenchmarkWriter) WriteHeader(int)       {}
 
 const compressionBenchmarkPayload = `{"owner_id":"00000000-0000-4000-8000-000000000001","username":"player-01","score":10,"rank":1,"metadata":{"region":"us-east-1"}}`
 
-func newCompressionBenchmarkHandler() http.HandlerFunc {
+func BenchmarkAPIResponseCompression(b *testing.B) {
 	payload := []byte(compressionBenchmarkPayload)
-	return func(w http.ResponseWriter, _ *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(payload)
-	}
-}
-
-func BenchmarkAPIResponseCompression(b *testing.B) {
-	handler := newCompressionBenchmarkHandler()
+	})
 	for _, tc := range []struct {
 		name       string
 		encoding   string
 		middleware string
 	}{
 		{name: "bare"},
-		{name: "passthrough", middleware: "nakama"},
-		{name: "gzip", encoding: "gzip", middleware: "nakama"},
-		{name: "satori_passthrough", middleware: "satori"},
-		{name: "satori_gzip_accepted", encoding: "gzip", middleware: "satori"},
-		{name: "satori_gzip_required", encoding: "gzip, identity;q=0", middleware: "satori"},
+		{name: "nakama/passthrough", middleware: "nakama"},
+		{name: "nakama/gzip", encoding: "gzip", middleware: "nakama"},
+		{name: "satori/passthrough", middleware: "satori"},
+		{name: "satori/gzip_skipped_size", encoding: "gzip", middleware: "satori"},
+		{name: "satori/gzip", encoding: "gzip, identity;q=0", middleware: "satori"},
+		{name: "gzhttp/passthrough", middleware: "gzhttp"},
+		{name: "gzhttp/gzip_skipped_size", encoding: "gzip", middleware: "gzhttp"},
+		{name: "gzhttp/gzip", encoding: "gzip", middleware: "gzhttp_min_size_0"},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			var h http.Handler = handler
@@ -63,6 +63,14 @@ func BenchmarkAPIResponseCompression(b *testing.B) {
 				h = compressHandler(h)
 			case "satori":
 				h = httpgzip.NewHandler(h, nil)
+			case "gzhttp":
+				h = gzhttp.GzipHandler(h)
+			case "gzhttp_min_size_0":
+				wrap, err := gzhttp.NewWrapper(gzhttp.MinSize(0))
+				if err != nil {
+					b.Fatal(err)
+				}
+				h = wrap(h)
 			}
 			benchmarkCompressionResponse(b, h, tc.encoding)
 		})
