@@ -10,6 +10,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted. Maximum 1048576 bytes.
 - Add support for `zstd` compression method for responses from both the client and console APIs.
 - Introduce IAP Subscription Notification types for subscriptions in grace period and on hold for registered hooks.
+- New runtime function to store a batch of purchases without validating them against their store.
 
 ### Changed
 - The HTTP API and console gateways call their gRPC services in-process instead of over a loopback connection.
