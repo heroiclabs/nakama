@@ -736,6 +736,103 @@ func ValidatePurchase(ctx context.Context, logger *zap.Logger, db *sql.DB, regis
 	return &api.ValidateIAPPurchaseResponse{Purchase: validatedPurchases}, nil
 }
 
+// StorePurchases stores purchases without validating them against their store, and returns them as stored in input order.
+func StorePurchases(ctx context.Context, logger *zap.Logger, db *sql.DB, registry *RuntimeIAPProviderRegistry, ins []*runtime.PurchaseStoreInput) ([]*api.ValidatedPurchase, error) {
+	if len(ins) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "expects at least one purchase")
+	}
+
+	storagePurchases := make([]*storagePurchase, 0, len(ins))
+	seenTransactionIDs := make(map[string]struct{}, len(ins))
+	for i, in := range ins {
+		if in == nil {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects a purchase", i))
+		}
+		userID, err := uuid.FromString(in.UserId)
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects user ID to be a valid identifier", i))
+		}
+		if in.TransactionId == "" {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects a transaction ID", i))
+		}
+		if _, seen := seenTransactionIDs[in.TransactionId]; seen {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects unique transaction IDs, duplicate: %s", i, in.TransactionId))
+		}
+		seenTransactionIDs[in.TransactionId] = struct{}{}
+		if in.ProductId == "" {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects a product ID", i))
+		}
+		store := int(in.Store)
+		if _, builtIn := api.StoreProvider_name[int32(store)]; !builtIn && registry.GetName(store) == "" {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects store to be a built-in store or the code of a registered IAP provider: %d", i, store))
+		}
+		if in.PurchaseTime.IsZero() {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects a purchase time", i))
+		}
+		if _, found := api.StoreEnvironment_name[int32(in.Environment)]; !found {
+			return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("purchase %d: expects a valid environment: %d", i, in.Environment))
+		}
+		storagePurchases = append(storagePurchases, &storagePurchase{
+			userID:        userID,
+			store:         store,
+			productId:     in.ProductId,
+			transactionId: in.TransactionId,
+			purchaseTime:  in.PurchaseTime,
+			refundTime:    in.RefundTime,
+			environment:   in.Environment,
+		})
+	}
+
+	// The upsert updates the given storage purchases in place, keep iterating them for input order.
+	if _, err := upsertPurchases(ctx, db, storagePurchases...); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			logger.Error("Error storing purchases", zap.Int("count", len(storagePurchases)), zap.Error(err))
+		}
+		return nil, err
+	}
+
+	purchases := make([]*api.ValidatedPurchase, 0, len(storagePurchases))
+	for i, sp := range storagePurchases {
+		purchase := &api.ValidatedPurchase{
+			UserId:           ins[i].UserId,
+			ProductId:        sp.productId,
+			TransactionId:    sp.transactionId,
+			Store:            api.StoreProvider(sp.store),
+			Provider:         registry.GetName(sp.store),
+			PurchaseTime:     timestamppb.New(sp.purchaseTime),
+			ProviderResponse: sp.rawResponse,
+			Environment:      sp.environment,
+			SeenBefore:       sp.seenBefore,
+		}
+		if sp.createTime.IsZero() {
+			// The transaction ID is owned by another store, nothing was stored.
+			logger.Warn("Purchase transaction ID belongs to another store, not storing.", zap.String("transaction_id", sp.transactionId), zap.Int("store", sp.store))
+			purchases = append(purchases, purchase)
+			continue
+		}
+
+		suid := sp.userID.String()
+		// Avoid reporting deleted users as system users.
+		if sp.userID.IsNil() {
+			suid = ""
+		}
+		purchase.UserId = suid
+		if sp.seenBefore {
+			// Only the refund time is updated on an existing purchase, return it as stored rather than the input.
+			purchase.ProductId = sp.storedProductId
+			purchase.PurchaseTime = timestamppb.New(sp.storedPurchaseTime)
+			purchase.Environment = sp.storedEnvironment
+			purchase.ProviderResponse = sp.storedRawResponse
+		}
+		purchase.CreateTime = timestamppb.New(sp.createTime)
+		purchase.UpdateTime = timestamppb.New(sp.updateTime)
+		purchase.RefundTime = timestamppb.New(sp.refundTime)
+		purchases = append(purchases, purchase)
+	}
+
+	return purchases, nil
+}
+
 type purchasesListCursor struct {
 	TransactionId string
 	PurchaseTime  *timestamppb.Timestamp
@@ -996,6 +1093,13 @@ type storagePurchase struct {
 	refundTime    time.Time
 	environment   api.StoreEnvironment
 	seenBefore    bool // Set by upsertPurchases
+
+	// Set by upsertPurchases when the purchase already existed. A conflict only updates the refund time, so these
+	// hold the stored values, which may differ from the input fields above.
+	storedProductId    string
+	storedPurchaseTime time.Time
+	storedEnvironment  api.StoreEnvironment
+	storedRawResponse  string
 }
 
 func upsertPurchases(ctx context.Context, db *sql.DB, purchases ...*storagePurchase) ([]*storagePurchase, error) {
@@ -1058,7 +1162,12 @@ RETURNING
 	transaction_id,
 	create_time,
 	update_time,
-	refund_time
+	refund_time,
+	product_id,
+	purchase_time,
+	environment,
+	-- Only needed for existing purchases, avoid sending back the payload just inserted.
+	CASE WHEN update_time > create_time THEN raw_response::text END
 `
 
 	rows, err := db.QueryContext(ctx, query, userIdParams, storeParams, transactionIdParams, productIdParams, purchaseTimeParams, rawResponseParams, environmentParams, refundTimeParams)
@@ -1072,7 +1181,11 @@ RETURNING
 		var createTime pgtype.Timestamptz
 		var updateTime pgtype.Timestamptz
 		var refundTime pgtype.Timestamptz
-		if err = rows.Scan(&dbUserID, &transactionId, &createTime, &updateTime, &refundTime); err != nil {
+		var productId string
+		var purchaseTime pgtype.Timestamptz
+		var environment api.StoreEnvironment
+		var rawResponse pgtype.Text
+		if err = rows.Scan(&dbUserID, &transactionId, &createTime, &updateTime, &refundTime, &productId, &purchaseTime, &environment, &rawResponse); err != nil {
 			_ = rows.Close()
 			return nil, err
 		}
@@ -1081,6 +1194,10 @@ RETURNING
 		storedPurchase.createTime = createTime.Time
 		storedPurchase.updateTime = updateTime.Time
 		storedPurchase.seenBefore = updateTime.Time.After(createTime.Time)
+		storedPurchase.storedProductId = productId
+		storedPurchase.storedPurchaseTime = purchaseTime.Time
+		storedPurchase.storedEnvironment = environment
+		storedPurchase.storedRawResponse = rawResponse.String
 		if refundTime.Time.Unix() != 0 {
 			storedPurchase.refundTime = refundTime.Time
 		}
