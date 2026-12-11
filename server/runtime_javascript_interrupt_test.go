@@ -453,12 +453,16 @@ func TestRuntimeJSMatchHandlerInterruptedWhenMatchStops(t *testing.T) {
 	}
 }
 
-func TestRuntimeJSMatchHandlerInterruptedWhenInvokedAfterMatchStops(t *testing.T) {
+func TestRuntimeJSMatchHandlerNotRunWhenInvokedAfterMatchStops(t *testing.T) {
 	core := newInterruptTestMatchCore(t, logger, nil, uuid.Must(uuid.NewV4()), atomic.NewBool(false))
 	core.Cancel()
 
-	_, err := core.MatchTerminate(0, map[string]any{"key": "value"}, 1)
-	require.ErrorIs(t, err, errMatchStopped, "a handler invoked once the match has stopped must be interrupted")
+	// A handler that returns at once would otherwise usually finish before the asynchronous interrupt lands.
+	_, err := core.MatchJoin(0, map[string]any{"key": "value"}, nil)
+	require.ErrorIs(t, err, errMatchStopped, "a short handler invoked once the match has stopped must not run")
+
+	_, err = core.MatchTerminate(0, map[string]any{"key": "value"}, 1)
+	require.ErrorIs(t, err, errMatchStopped, "a long handler invoked once the match has stopped must not run")
 }
 
 func TestRuntimeJSMatchStuckHandlerStoppedWithMatch(t *testing.T) {

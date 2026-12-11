@@ -192,9 +192,13 @@ func NewRuntimeJavascriptMatchCore(logger *zap.Logger, module string, db *sql.DB
 	return core, nil
 }
 
-// invoke calls a match handler, interrupting it if the match is stopped while it runs, or at once if the match has
-// already stopped.
+// invoke calls a match handler, interrupting it if the match is stopped while it runs. A handler invoked once the match
+// has already stopped is not run at all.
 func (rm *RuntimeJavaScriptMatchCore) invoke(fn goja.Callable, args ...goja.Value) (goja.Value, error) {
+	if rm.goCtx.Err() != nil {
+		// The interrupt arrives asynchronously, so a short handler could otherwise run to completion before it lands.
+		return nil, errMatchStopped
+	}
 	retVal, err := callInterruptible(rm.vm, rm.goCtx, fn, args...)
 	if _, ok := errors.AsType[*goja.InterruptedError](err); ok {
 		// The interrupt may have left the state of the script inconsistent, which is fine only because the match ends
