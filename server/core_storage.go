@@ -16,6 +16,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/md5"
 	"database/sql"
@@ -26,7 +27,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/gofrs/uuid/v5"
@@ -80,18 +83,14 @@ func (op *StorageOpWrite) expectedVersion() string {
 func (s StorageOpWrites) Len() int {
 	return len(s)
 }
-func (s StorageOpWrites) Swap(i, j int) {
-	s[i], s[j] = s[j], s[i]
-}
-func (s StorageOpWrites) Less(i, j int) bool {
-	s1, s2 := s[i], s[j]
-	if s1.Object.Collection != s2.Object.Collection {
-		return s1.Object.Collection < s2.Object.Collection
-	}
-	if s1.Object.Key != s2.Object.Key {
-		return s1.Object.Key < s2.Object.Key
-	}
-	return s1.OwnerID < s2.OwnerID
+
+// compareStorageOpWrites orders writes by collection, key, then owner.
+func compareStorageOpWrites(a, b *StorageOpWrite) int {
+	return cmp.Or(
+		strings.Compare(a.Object.Collection, b.Object.Collection),
+		strings.Compare(a.Object.Key, b.Object.Key),
+		strings.Compare(a.OwnerID, b.OwnerID),
+	)
 }
 
 // Internal representation for a batch of storage delete operations.
@@ -582,12 +581,11 @@ SELECT collection, key, user_id, value, version, read, write, create_time, updat
 
 func StorageWriteObjects(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Metrics, storageIndex StorageIndex, authoritativeWrite bool, ops StorageOpWrites) (*api.StorageObjectAcks, codes.Code, error) {
 	var acks []*api.StorageObjectAck
-	var sortedWrites StorageOpWrites
 
 	if err := ExecuteInTxPgx(ctx, db, func(tx pgx.Tx) error {
 		// If the transaction is retried ensure we wipe any acks that may have been prepared by previous attempts.
 		var writeErr error
-		sortedWrites, acks, writeErr = storageWriteObjects(ctx, logger, metrics, tx, authoritativeWrite, ops)
+		acks, writeErr = storageWriteObjects(ctx, logger, metrics, tx, authoritativeWrite, ops)
 		if writeErr != nil {
 			if errors.Is(writeErr, runtime.ErrStorageRejectedVersion) {
 				return StatusError(codes.FailedPrecondition, "Storage write rejected.", writeErr)
@@ -607,32 +605,34 @@ func StorageWriteObjects(ctx context.Context, logger *zap.Logger, db *sql.DB, me
 		return nil, codes.Internal, err
 	}
 
-	storageIndexWrite(ctx, storageIndex, sortedWrites, acks)
+	storageIndexWrite(ctx, storageIndex, ops, acks)
 
 	return &api.StorageObjectAcks{Acks: acks}, codes.OK, nil
 }
 
-func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metrics, tx pgx.Tx, authoritativeWrite bool, ops StorageOpWrites) (StorageOpWrites, []*api.StorageObjectAck, error) {
+func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metrics, tx pgx.Tx, authoritativeWrite bool, ops StorageOpWrites) ([]*api.StorageObjectAck, error) {
 	// Ensure writes are processed in a consistent order to avoid deadlocks from concurrent operations.
-	// Sorting done on a copy to ensure we don't modify the input, which may be re-used on transaction retries.
-	sortedOps := make(StorageOpWrites, 0, len(ops))
-	indexedOps := make(map[*StorageOpWrite]int, len(ops))
-	for i, op := range ops {
-		sortedOps = append(sortedOps, op)
-		indexedOps[op] = i
+	// Sorting done on input positions to ensure we don't modify the input, which may be re-used on transaction retries.
+	// The sort is stable so writes to the same object run in input order, and the last one is stored.
+	sortedIndexes := make([]int, len(ops))
+	for i := range sortedIndexes {
+		sortedIndexes[i] = i
 	}
-	sort.Sort(sortedOps)
+	slices.SortStableFunc(sortedIndexes, func(i, j int) int {
+		return compareStorageOpWrites(ops[i], ops[j])
+	})
 	// Run operations in the sorted order.
 	acks := make([]*api.StorageObjectAck, ops.Len())
 
 	batch := &pgx.Batch{}
-	for _, op := range sortedOps {
-		storagePrepBatch(batch, authoritativeWrite, op)
+	for _, i := range sortedIndexes {
+		storagePrepBatch(batch, authoritativeWrite, ops[i])
 	}
 
 	br := tx.SendBatch(ctx, batch)
 	defer br.Close() // TODO: need to "drain" batch, otherwise it logs all unprocessed queries
-	for _, op := range sortedOps {
+	for _, i := range sortedIndexes {
+		op := ops[i]
 		object := op.Object
 		var resultRead int32
 		var resultWrite int32
@@ -645,16 +645,16 @@ func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metric
 			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok {
 				if pgErr.Code == dbErrorUniqueViolation {
 					metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "version"}, 1)
-					return nil, nil, runtime.ErrStorageRejectedVersion
+					return nil, runtime.ErrStorageRejectedVersion
 				}
-				return nil, nil, err
+				return nil, err
 			} else if errors.Is(err, pgx.ErrNoRows) {
 				// Not every case from storagePrepWriteObject can return NoRows, but those
 				// which do are always ErrStorageRejectedVersion
 				metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "version"}, 1)
-				return nil, nil, runtime.ErrStorageRejectedVersion
+				return nil, runtime.ErrStorageRejectedVersion
 			}
-			return nil, nil, err
+			return nil, err
 		}
 
 		if !isUpsert {
@@ -663,11 +663,11 @@ func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metric
 			if !authoritativeWrite && resultWrite != 1 {
 				// - permission: non-authoritative write & original row write != 1
 				metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "permission"}, 1)
-				return nil, nil, runtime.ErrStorageRejectedPermission
+				return nil, runtime.ErrStorageRejectedPermission
 			} else if object.Version != "" {
 				// - version mismatch
 				metrics.StorageWriteRejectCount(map[string]string{"collection": object.Collection, "reason": "version"}, 1)
-				return nil, nil, runtime.ErrStorageRejectedVersion
+				return nil, runtime.ErrStorageRejectedVersion
 			}
 		}
 
@@ -679,10 +679,10 @@ func storageWriteObjects(ctx context.Context, logger *zap.Logger, metrics Metric
 			CreateTime: timestamppb.New(createTime),
 			UpdateTime: timestamppb.New(updateTime),
 		}
-		acks[indexedOps[op]] = ack
+		acks[i] = ack
 	}
 
-	return sortedOps, acks, nil
+	return acks, nil
 }
 
 func StorageWriteWithRetries(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Metrics, storageIndex StorageIndex, objectIDs []*api.ReadStorageObjectId, updateFn func(objects []*api.StorageObject) ([]*runtime.StorageWrite, error), maxRetries int) (*api.StorageObjectAcks, error) {
@@ -901,16 +901,29 @@ func storageDeleteObjects(ctx context.Context, logger *zap.Logger, tx pgx.Tx, au
 }
 
 func storageIndexWrite(ctx context.Context, storageIndex StorageIndex, ops StorageOpWrites, acks []*api.StorageObjectAck) {
-	sw := make([]*api.StorageObject, 0, len(ops))
+	type objectID struct {
+		collection, key, userID string
+	}
+	// Index only the last write to each object, which is the one stored. A batch with several documents for the same
+	// object would keep all of them, as a document only replaces those already in the index.
+	lastWrites := make(map[objectID]int, len(ops))
 	for i, o := range ops {
+		lastWrites[objectID{o.Object.Collection, o.Object.Key, o.OwnerID}] = i
+	}
+
+	sw := make([]*api.StorageObject, 0, len(lastWrites))
+	for i, o := range ops {
+		if lastWrites[objectID{o.Object.Collection, o.Object.Key, o.OwnerID}] != i {
+			continue
+		}
 		sw = append(sw, &api.StorageObject{
 			Collection:      o.Object.Collection,
 			Key:             o.Object.Key,
 			UserId:          o.OwnerID,
 			Value:           o.Object.Value,
 			Version:         acks[i].Version,
-			PermissionRead:  o.Object.PermissionRead.GetValue(),
-			PermissionWrite: o.Object.PermissionWrite.GetValue(),
+			PermissionRead:  o.permissionRead(),
+			PermissionWrite: o.permissionWrite(),
 			CreateTime:      acks[i].CreateTime,
 			UpdateTime:      acks[i].UpdateTime,
 		})

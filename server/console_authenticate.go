@@ -73,9 +73,9 @@ func (s *ConsoleTokenClaims) GetSubject() (string, error) {
 }
 
 func parseConsoleToken(hmacSecretByte []byte, tokenString string) (id, username, email string, userAcl acl.Permission, exp int64, ok bool, err error) {
-	token, err := jwt.ParseWithClaims(tokenString, &ConsoleTokenClaims{}, func(token *jwt.Token) (any, error) {
+	token, err := jwtParserWithRestrictions.ParseWithClaims(tokenString, &ConsoleTokenClaims{}, func(token *jwt.Token) (any, error) {
 		return hmacSecretByte, nil
-	}, jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{"HS256"}))
+	})
 	if err != nil {
 		return
 	}
@@ -107,7 +107,7 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 		var mfaSecret, mfaRecoveryCodes []byte
 		switch in.Username {
 		case s.config.GetConsole().Username:
-			if in.Password == s.config.GetConsole().Password {
+			if consoleAdminPasswordMatches(s.config.GetConsole(), in.Password) {
 				userAcl = acl.Admin()
 				uname = in.Username
 				userId = uuid.Nil
@@ -142,14 +142,7 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 					return status.Error(codes.Internal, "Internal error")
 				}
 			} else {
-				if lockout, until := s.loginAttemptCache.Add(s.config.GetConsole().Username, ip); lockout != LockoutTypeNone {
-					switch lockout {
-					case LockoutTypeAccount:
-						logger.Info(fmt.Sprintf("Console admin account locked until %v.", until))
-					case LockoutTypeIp:
-						logger.Info(fmt.Sprintf("Console admin IP locked until %v.", until))
-					}
-				}
+				recordConsoleLoginFailure(logger, s.loginAttemptCache, s.config.GetConsole().Username, ip)
 				return status.Error(codes.Unauthenticated, "Invalid credentials.")
 			}
 		default:
@@ -163,8 +156,6 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 		if userAcl.IsNone() {
 			return status.Error(codes.Unauthenticated, "Invalid credentials.")
 		}
-
-		s.loginAttemptCache.Reset(uname)
 
 		mfaEnabled = mfaSecret != nil
 
@@ -203,9 +194,12 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 
 			ok, err := optConfig.Authenticate(in.Mfa)
 			if err != nil {
+				// Count malformed codes too, so MFA guesses are never free.
+				recordConsoleLoginFailure(logger, s.loginAttemptCache, uname, ip)
 				return status.Error(codes.InvalidArgument, "The MFA code used is incorrectly formatted.")
 			}
 			if !ok {
+				recordConsoleLoginFailure(logger, s.loginAttemptCache, uname, ip)
 				return status.Error(codes.Unauthenticated, "The MFA code is invalid.")
 			}
 
@@ -266,6 +260,10 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 		return nil, err
 	}
 
+	// Clear the account's failed attempts only once both the password and any MFA code have been verified, and remember
+	// the address.
+	s.loginAttemptCache.Reset(uname, ip)
+
 	if mfaRequired && !mfaEnabled {
 		return &console.ConsoleSession{MfaCode: mfaCode}, nil
 	}
@@ -293,9 +291,20 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 	return &console.ConsoleSession{Token: signedToken}, nil
 }
 
+// recordConsoleLoginFailure records a failed console login attempt for the account and logs any resulting lockout.
+func recordConsoleLoginFailure(logger *zap.Logger, loginAttemptCache LoginAttemptCache, uname, ip string) {
+	accountLockedUntil, ipLockedUntil := loginAttemptCache.Add(uname, ip)
+	if !accountLockedUntil.IsZero() {
+		logger.Info("Console account locked.", zap.String("username", uname), zap.Time("until", accountLockedUntil.UTC()))
+	}
+	if !ipLockedUntil.IsZero() {
+		logger.Info("Console IP locked.", zap.String("username", uname), zap.String("ip", ip), zap.Time("until", ipLockedUntil.UTC()))
+	}
+}
+
 func (s *ConsoleServer) AuthenticateLogout(ctx context.Context, in *console.AuthenticateLogoutRequest) (*emptypb.Empty, error) {
 	logger, _ := LoggerWithTraceId(ctx, s.logger)
-	token, err := jwt.Parse(in.Token, func(token *jwt.Token) (any, error) {
+	token, err := jwtParser.Parse(in.Token, func(token *jwt.Token) (any, error) {
 		if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
 			return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
 		}
@@ -433,9 +442,8 @@ func (s *ConsoleServer) lookupConsoleUser(ctx context.Context, logger *zap.Logge
 	err = s.db.QueryRowContext(ctx, query, unameOrEmail).Scan(&id, &uname, &email, &permissionBytes, &dbPassword, &mfaRequired, &mfaSecret, &mfaRecoveryCodes, &dbDisableTime)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			if lockout, until := s.loginAttemptCache.Add("", ip); lockout == LockoutTypeIp {
-				logger.Info(fmt.Sprintf("Console user IP locked until %v.", until))
-			}
+			// No account to count against for unknown users, only the IP.
+			recordConsoleLoginFailure(logger, s.loginAttemptCache, "", ip)
 			err = status.Error(codes.Unauthenticated, "Invalid credentials.")
 		}
 		// Call hash function to help obfuscate response time when user does not exist.
@@ -466,14 +474,7 @@ func (s *ConsoleServer) lookupConsoleUser(ctx context.Context, logger *zap.Logge
 	// Check password
 	err = bcrypt.CompareHashAndPassword(dbPassword, []byte(password))
 	if err != nil {
-		if lockout, until := s.loginAttemptCache.Add(uname, ip); lockout != LockoutTypeNone {
-			switch lockout {
-			case LockoutTypeAccount:
-				logger.Info(fmt.Sprintf("Console user account locked until %v.", until))
-			case LockoutTypeIp:
-				logger.Info(fmt.Sprintf("Console user IP locked until %v.", until))
-			}
-		}
+		recordConsoleLoginFailure(logger, s.loginAttemptCache, uname, ip)
 		err = status.Error(codes.Unauthenticated, "Invalid credentials.")
 		return
 	}

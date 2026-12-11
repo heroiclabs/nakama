@@ -4,7 +4,14 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Added
+- Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.
+- New `socket.response_compression_min_bytes` config option for client API minimum response size before compression is attempted. Maximum 1048576 bytes.
+- New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted. Maximum 1048576 bytes.
+- Add support for `zstd` compression method for responses from both the client and console APIs.
+
 ### Changed
+- The HTTP API and console gateways call their gRPC services in-process instead of over a loopback connection.
 - More consistent time and memory performance in default matchmaker selection.
 - Stop HTTP RPC error responses from including the JavaScript runtime stack trace.
 - JavaScript/TypeScript runtime authoritative matches now check for `null` returns from terminate and signal earlier.
@@ -13,6 +20,21 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Limit Fleet Manager namespaces to a URL-safe character set.
 - Matchmaker now gives higher priority to longest-waiting groups by average wait time.
 - Accept Google `google_auth.credentials_json` without `redirect_uris`, as downloaded for Play Games server-side access.
+- Real-time socket connections now use the `coder/websocket` library, with fewer allocations per message and no locking shared between socket reads and writes.
+- Client IP detection now treats the connected peer as the last hop for every request type, applying `socket.proxy_count` consistently. Deployments behind a load balancer that adds `X-Forwarded-For` need `socket.proxy_count` of at least 1, the default. Proxies on the same host connecting over loopback are not counted, so `socket.proxy_count` should not be increased for them.
+- More efficient request and response compression implementation on both client and console APIs.
+- Drop support for unused legacy `deflate` compression method.
+- Request bodies carrying a `gzip` compression header no longer fall back to a plain read if decompression fails.
+- Compressed request bodies are now limited to the configured maximum request size after decompression, not only before.
+- Real-time message hooks and RPC functions now receive a context carrying the `socket.processing_timeout_ms` deadline, which is cancelled once the message finishes processing.
+- Re-enable console login lockout by client IP, based on the IP determined by `socket.proxy_count`. IPv6 clients are grouped by /64 network.
+- Console account lockouts no longer apply to addresses the account has previously logged in from successfully.
+- Repeated console account lockouts now double in length, from 1 minute up to 1 hour. They return to 1 minute after a successful login through the console login page, or after a day without lockouts.
+- Console lockouts from Basic authentication are now logged as structured `Console account locked.` and `Console IP locked.` messages, replacing `Console admin account locked until ...` and `Console admin IP locked until ...`.
+- Console lockouts are now logged once when they start, and failed attempts during a lockout no longer extend it. A failed attempt that starts both an account and an IP lockout now logs both.
+- The console admin password is now compared in constant time.
+- The console no longer sends new console user details to Heroic Labs when users are added, and the newsletter subscription option is ignored.
+- Build with Go 1.27.5.
 
 ### Fixed
 - Support multiple subscriptions in the IAP provider subscription validation reply.
@@ -33,6 +55,32 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Preserve sender username in JavaScript/TypeScript authoritative match dispatcher broadcasts.
 - Fix potential error when party list operation inputs and cursor do not match.
 - Fix matchmaker session conflict flag usage across combinations being considered for matching.
+- Slow socket writes to a client no longer delay processing of messages received from that client.
+- Fix a race where a server-initiated socket close could drop its close reason and final notifications, such as ban or single socket notices.
+- Server-initiated socket closes triggered while processing a client message no longer always wait the full close ack timeout.
+- Socket close reasons longer than the WebSocket limit are now truncated, rather than preventing the close message from being sent.
+- JSON format sockets now report messages that cannot be encoded as errors, rather than sending an empty message to the client.
+- Runtime shutdown function contexts now release their resources once the shutdown function returns.
+- Real-time message processing, including hooks and RPC functions, is now cancelled when the client's connection times out or fails, rather than continuing for a client that has gone.
+- JavaScript runtime functions now stop running when their context is cancelled or times out, rather than only failing their next Nakama API call.
+- Real-time RPC functions now receive the request trace ID in their context, for consistent log correlation.
+- Fix potential race condition in fetching an individual leaderboard rank.
+- Fix potential duplicate presence leaves passed to authoritative match handlers.
+- Ensure invalid match label updates are dropped as early as possible to avoid more processing.
+- Fix friends of friends pagination order and consistency.
+- Fix storage index entries recording another object's version and timestamps when several objects are written in one call.
+- JavaScript/TypeScript runtime log lines no longer sometimes include the request trace ID more than once.
+- Fix banning multiple users from a group in one call only banning the first user, while removing the others from the group.
+- Custom console HTTP handlers now accept console session tokens, not only Basic authentication.
+- Console logins now count failed MFA codes towards account lockout.
+- Console `/debug/pprof` routes, and routes registered with `registerConsoleRouter`, are now subject to console login lockouts.
+- Console Basic authentication attempts with an unknown username now count towards the IP lockout.
+- A panic while processing a real-time message now closes that session and cleans it up straight away, rather than leaving it connected until it times out.
+- Match join requests using a session token in place of a match token now receive an invalid match token error, rather than causing a panic. Match tokens must now also carry an expiry.
+- JavaScript runtimes are no longer reused after a function call is interrupted or panics, and a Go panic during a JavaScript function call now returns an internal error. Calls whose context is already cancelled or expired are not started.
+- JavaScript/TypeScript authoritative match handlers are now interrupted when their match stops, rather than running to completion.
+- Fix storage index entries recording read and write permissions of 0 for objects written without explicit permissions, which hid them from their owners in index listings.
+- Fix writing the same storage object more than once in one call not always keeping the last write, and the storage index keeping an entry for each write.
 
 ## [3.42.0] - 2026-11-03
 ### Added

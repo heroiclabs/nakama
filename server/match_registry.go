@@ -212,10 +212,7 @@ func (r *LocalMatchRegistry) processLabelUpdates(batch *index.Batch) {
 			batch.Delete(bluge.Identifier(id))
 			continue
 		}
-		doc, err := MapMatchIndexEntry(id, op)
-		if err != nil {
-			r.logger.Error("error mapping match index entry to doc: %v", zap.Error(err))
-		}
+		doc := MapMatchIndexEntry(id, op)
 		batch.Update(bluge.Identifier(id), doc)
 	}
 
@@ -275,17 +272,17 @@ func (r *LocalMatchRegistry) NewMatch(logger *zap.Logger, id uuid.UUID, core Run
 
 func (r *LocalMatchRegistry) GetMatch(ctx context.Context, id string) (*api.Match, string, error) {
 	// Validate the match ID.
-	idComponents := strings.SplitN(id, ".", 2)
-	if len(idComponents) != 2 {
+	matchIDStr, node, valid := strings.Cut(id, ".")
+	if !valid {
 		return nil, "", runtime.ErrMatchIdInvalid
 	}
-	matchID, err := uuid.FromString(idComponents[0])
+	matchID, err := uuid.FromString(matchIDStr)
 	if err != nil {
 		return nil, "", runtime.ErrMatchIdInvalid
 	}
 
 	// Relayed match.
-	if idComponents[1] == "" {
+	if node == "" {
 		size := r.tracker.CountByStream(PresenceStream{Mode: StreamModeMatchRelayed, Subject: matchID})
 		if size == 0 {
 			return nil, "", nil
@@ -298,7 +295,7 @@ func (r *LocalMatchRegistry) GetMatch(ctx context.Context, id string) (*api.Matc
 	}
 
 	// Authoritative match.
-	if idComponents[1] != r.node {
+	if node != r.node {
 		return nil, "", nil
 	}
 
@@ -541,8 +538,8 @@ func (r *LocalMatchRegistry) ListMatches(ctx context.Context, limit int, authori
 	// Use any eligible authoritative matches first.
 	if labelResults != nil {
 		for _, hit := range labelResults.Hits {
-			matchIDComponents := strings.SplitN(hit.ID, ".", 2)
-			id := uuid.FromStringOrNil(matchIDComponents[0])
+			matchIDStr, _, _ := strings.Cut(hit.ID, ".")
+			id := uuid.FromStringOrNil(matchIDStr)
 
 			mh, ok := r.matches.Load(id)
 			if !ok {
@@ -792,22 +789,22 @@ func (r *LocalMatchRegistry) SendData(id uuid.UUID, node string, userID, session
 
 func (r *LocalMatchRegistry) Signal(ctx context.Context, id, data string) (string, error) {
 	// Validate the match ID.
-	idComponents := strings.SplitN(id, ".", 2)
-	if len(idComponents) != 2 {
+	matchIDStr, node, valid := strings.Cut(id, ".")
+	if !valid {
 		return "", runtime.ErrMatchIdInvalid
 	}
-	matchID, err := uuid.FromString(idComponents[0])
+	matchID, err := uuid.FromString(matchIDStr)
 	if err != nil {
 		return "", runtime.ErrMatchIdInvalid
 	}
 
 	// Relayed match.
-	if idComponents[1] == "" {
+	if node == "" {
 		return "", runtime.ErrMatchNotFound
 	}
 
 	// Authoritative match.
-	if idComponents[1] != r.node {
+	if node != r.node {
 		return "", runtime.ErrMatchNotFound
 	}
 
@@ -887,7 +884,7 @@ func (r *LocalMatchRegistry) GetState(ctx context.Context, id uuid.UUID, node st
 	}
 }
 
-func MapMatchIndexEntry(id string, in *MatchIndexEntry) (*bluge.Document, error) {
+func MapMatchIndexEntry(id string, in *MatchIndexEntry) *bluge.Document {
 	rv := bluge.NewDocument(id)
 
 	rv.AddField(bluge.NewKeywordField("node", in.Node).StoreValue())
@@ -900,5 +897,5 @@ func MapMatchIndexEntry(id string, in *MatchIndexEntry) (*bluge.Document, error)
 		BlugeWalkDocument(in.Label, []string{"label"}, map[string]bool{}, rv)
 	}
 
-	return rv, nil
+	return rv
 }

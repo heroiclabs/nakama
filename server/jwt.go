@@ -20,14 +20,17 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 )
 
+var jwtParser = jwt.NewParser()
+var jwtParserWithRestrictions = jwt.NewParser(jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+
 func generateJWTToken(signingKey string, claims jwt.Claims) (string, error) {
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(signingKey))
 }
 
 func parseJWTToken(signingKey, tokenString string, outClaims jwt.Claims) error {
-	token, err := jwt.ParseWithClaims(tokenString, outClaims, func(token *jwt.Token) (any, error) {
+	token, err := jwtParserWithRestrictions.ParseWithClaims(tokenString, outClaims, func(token *jwt.Token) (any, error) {
 		return []byte(signingKey), nil
-	}, jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{"HS256"}))
+	})
 	if err != nil {
 		return err
 	}

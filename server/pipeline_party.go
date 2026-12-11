@@ -99,15 +99,15 @@ func (p *Pipeline) partyJoin(ctx context.Context, logger *zap.Logger, session Se
 	incoming := envelope.GetPartyJoin()
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -115,7 +115,6 @@ func (p *Pipeline) partyJoin(ctx context.Context, logger *zap.Logger, session Se
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	autoJoin, err := p.partyRegistry.PartyJoinRequest(ctx, partyID, node, &Presence{
@@ -170,15 +169,15 @@ func (p *Pipeline) partyLeave(ctx context.Context, logger *zap.Logger, session S
 	incoming := envelope.GetPartyLeave()
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -186,7 +185,6 @@ func (p *Pipeline) partyLeave(ctx context.Context, logger *zap.Logger, session S
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	p.tracker.Untrack(session.ID(), PresenceStream{Mode: StreamModeParty, Subject: partyID, Label: node}, session.UserID())
@@ -210,15 +208,15 @@ func (p *Pipeline) partyPromote(ctx context.Context, logger *zap.Logger, session
 	}
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -226,7 +224,6 @@ func (p *Pipeline) partyPromote(ctx context.Context, logger *zap.Logger, session
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyPromote(ctx, partyID, node, session.ID().String(), p.node, incoming.Presence)
@@ -257,15 +254,15 @@ func (p *Pipeline) partyAccept(ctx context.Context, logger *zap.Logger, session 
 	}
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -273,7 +270,6 @@ func (p *Pipeline) partyAccept(ctx context.Context, logger *zap.Logger, session 
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyAccept(ctx, partyID, node, session.ID().String(), p.node, incoming.Presence)
@@ -304,15 +300,15 @@ func (p *Pipeline) partyRemove(ctx context.Context, logger *zap.Logger, session 
 	}
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -320,7 +316,6 @@ func (p *Pipeline) partyRemove(ctx context.Context, logger *zap.Logger, session 
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyRemove(ctx, partyID, node, session.ID().String(), p.node, incoming.Presence)
@@ -342,15 +337,15 @@ func (p *Pipeline) partyClose(ctx context.Context, logger *zap.Logger, session S
 	incoming := envelope.GetPartyClose()
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -358,7 +353,6 @@ func (p *Pipeline) partyClose(ctx context.Context, logger *zap.Logger, session S
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyClose(ctx, partyID, node, session.ID().String(), p.node)
@@ -380,15 +374,15 @@ func (p *Pipeline) partyJoinRequestList(ctx context.Context, logger *zap.Logger,
 	incoming := envelope.GetPartyJoinRequestList()
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -396,7 +390,6 @@ func (p *Pipeline) partyJoinRequestList(ctx context.Context, logger *zap.Logger,
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	presences, err := p.partyRegistry.PartyJoinRequestList(ctx, partyID, node, session.ID().String(), p.node)
@@ -473,15 +466,15 @@ func (p *Pipeline) partyMatchmakerAdd(ctx context.Context, logger *zap.Logger, s
 	}
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -489,7 +482,6 @@ func (p *Pipeline) partyMatchmakerAdd(ctx context.Context, logger *zap.Logger, s
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	ticket, memberPresenceIDs, err := p.partyRegistry.PartyMatchmakerAdd(ctx, partyID, node, session.ID().String(), p.node, query, minCount, maxCount, countMultiple, incoming.StringProperties, incoming.NumericProperties)
@@ -537,15 +529,15 @@ func (p *Pipeline) partyMatchmakerRemove(ctx context.Context, logger *zap.Logger
 	}
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -553,7 +545,6 @@ func (p *Pipeline) partyMatchmakerRemove(ctx context.Context, logger *zap.Logger
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyMatchmakerRemove(ctx, partyID, node, session.ID().String(), p.node, incoming.Ticket)
@@ -575,15 +566,15 @@ func (p *Pipeline) partyDataSend(ctx context.Context, logger *zap.Logger, sessio
 	incoming := envelope.GetPartyDataSend()
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -591,7 +582,6 @@ func (p *Pipeline) partyDataSend(ctx context.Context, logger *zap.Logger, sessio
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyDataSend(ctx, partyID, node, session.ID().String(), p.node, incoming.OpCode, incoming.Data)
@@ -613,15 +603,15 @@ func (p *Pipeline) partyUpdate(ctx context.Context, logger *zap.Logger, session 
 	incoming := envelope.GetPartyUpdate()
 
 	// Validate the party ID.
-	partyIDComponents := strings.SplitN(incoming.PartyId, ".", 2)
-	if len(partyIDComponents) != 2 {
+	partyIDStr, node, valid := strings.Cut(incoming.PartyId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid party ID",
 		}}}, true)
 		return false, nil
 	}
-	partyID, err := uuid.FromString(partyIDComponents[0])
+	partyID, err := uuid.FromString(partyIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -629,7 +619,6 @@ func (p *Pipeline) partyUpdate(ctx context.Context, logger *zap.Logger, session 
 		}}}, true)
 		return false, nil
 	}
-	node := partyIDComponents[1]
 
 	// Handle through the party registry.
 	err = p.partyRegistry.PartyUpdate(ctx, partyID, node, session.ID().String(), p.node, incoming.Label, incoming.Open, incoming.Hidden)

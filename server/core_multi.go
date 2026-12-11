@@ -32,7 +32,6 @@ func MultiUpdate(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Me
 	}
 
 	var storageWriteAcks []*api.StorageObjectAck
-	var storageWriteOps StorageOpWrites
 	var walletUpdateResults []*runtime.WalletUpdateResult
 
 	if err := ExecuteInTxPgx(ctx, db, func(tx pgx.Tx) error {
@@ -46,7 +45,7 @@ func MultiUpdate(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Me
 		}
 
 		// Execute any storage updates.
-		storageWriteOps, storageWriteAcks, updateErr = storageWriteObjects(ctx, logger, metrics, tx, true, storageWrites)
+		storageWriteAcks, updateErr = storageWriteObjects(ctx, logger, metrics, tx, true, storageWrites)
 		if updateErr != nil {
 			if errors.Is(updateErr, runtime.ErrStorageRejectedVersion) {
 				return StatusError(codes.FailedPrecondition, "Storage write rejected.", updateErr)
@@ -79,7 +78,7 @@ func MultiUpdate(ctx context.Context, logger *zap.Logger, db *sql.DB, metrics Me
 	}
 
 	// Update storage index.
-	storageIndexWrite(ctx, storageIndex, storageWriteOps, storageWriteAcks)
+	storageIndexWrite(ctx, storageIndex, storageWrites, storageWriteAcks)
 	storageIndex.Delete(ctx, storageDeletes)
 
 	return storageWriteAcks, walletUpdateResults, nil

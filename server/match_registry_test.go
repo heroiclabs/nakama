@@ -25,6 +25,7 @@ import (
 	"github.com/blugelabs/bluge"
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/runtime"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/atomic"
 	"go.uber.org/zap"
@@ -473,10 +474,62 @@ func TestMatchRegistryAuthoritativeMatchAndListMatchesWithQueryingAndBoost(t *te
 	}
 }
 
+func TestMatchRegistryGetMatchAndSignalIdHandling(t *testing.T) {
+	ctx := context.Background()
+	matchRegistry, runtimeMatchCreateFunc, err := createTestMatchRegistry(t, loggerForTest(t))
+	require.NoError(t, err)
+	defer matchRegistry.Stop(0)
+
+	created, err := matchRegistry.CreateMatch(ctx, runtimeMatchCreateFunc, "match", map[string]any{})
+	require.NoError(t, err)
+	matchID, node, found := strings.Cut(created, ".")
+	require.True(t, found)
+	require.Equal(t, "node", node)
+
+	testCases := []struct {
+		name string
+		id   string
+		// Whether GetMatch returns the authoritative match, and the error it returns.
+		getFound bool
+		getErr   error
+		// The result and error Signal returns.
+		signalResult string
+		signalErr    error
+	}{
+		{name: "empty", id: "", getErr: runtime.ErrMatchIdInvalid, signalErr: runtime.ErrMatchIdInvalid},
+		{name: "not a match ID", id: "abc", getErr: runtime.ErrMatchIdInvalid, signalErr: runtime.ErrMatchIdInvalid},
+		{name: "match UUID without a node", id: matchID, getErr: runtime.ErrMatchIdInvalid, signalErr: runtime.ErrMatchIdInvalid},
+		{name: "relayed match with no presences", id: matchID + ".", signalErr: runtime.ErrMatchNotFound},
+		{name: "authoritative match on this node", id: matchID + ".node", getFound: true, signalResult: "signal received: data"},
+		{name: "authoritative match on another node", id: matchID + ".a.b", signalErr: runtime.ErrMatchNotFound},
+		{name: "node without a match UUID", id: ".node", getErr: runtime.ErrMatchIdInvalid, signalErr: runtime.ErrMatchIdInvalid},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			match, matchNode, err := matchRegistry.GetMatch(ctx, tc.id)
+			assert.ErrorIs(t, err, tc.getErr, "GetMatch error")
+			if tc.getFound {
+				require.NotNil(t, match, "GetMatch match")
+				assert.Equal(t, created, match.MatchId)
+				assert.True(t, match.Authoritative)
+				assert.Equal(t, "node", matchNode)
+			} else {
+				assert.Nil(t, match, "GetMatch match")
+				assert.Empty(t, matchNode, "GetMatch node")
+			}
+
+			result, err := matchRegistry.Signal(ctx, tc.id, "data")
+			assert.ErrorIs(t, err, tc.signalErr, "Signal error")
+			assert.Equal(t, tc.signalResult, result, "Signal result")
+		})
+	}
+}
+
 func matchUUIDFromString(matchIDString string) (uuid.UUID, error) {
-	matchIDComponents := strings.SplitN(matchIDString, ".", 2)
-	if len(matchIDComponents) != 2 {
+	matchIDStr, _, valid := strings.Cut(matchIDString, ".")
+	if !valid {
 		return uuid.Nil, fmt.Errorf("error splitting uuui.host")
 	}
-	return uuid.FromString(matchIDComponents[0])
+	return uuid.FromString(matchIDStr)
 }

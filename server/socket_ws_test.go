@@ -15,13 +15,14 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"testing"
 
+	"github.com/coder/websocket"
 	"github.com/gofrs/uuid/v5"
-	"github.com/gorilla/websocket"
 	"github.com/heroiclabs/nakama-common/api"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -49,7 +50,7 @@ func TestWebSocketRejectsSessionAfterLogout(t *testing.T) {
 		}
 		t.Fatalf("expected websocket upgrade before logout: %v", err)
 	}
-	wsConn.Close()
+	wsConn.CloseNow()
 
 	_, err = client.SessionLogout(ctx, &api.SessionLogoutRequest{
 		Token: session.Token,
@@ -101,5 +102,5 @@ func dialGameWebSocket(bearerToken, queryToken string) (*websocket.Conn, *http.R
 		header.Set("Authorization", "Bearer "+bearerToken)
 	}
 
-	return websocket.DefaultDialer.Dial(wsURL, header)
+	return websocket.Dial(context.Background(), wsURL, &websocket.DialOptions{HTTPHeader: header})
 }

@@ -15,24 +15,26 @@
 package server
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"io"
 	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/coder/websocket"
 	"github.com/gofrs/uuid/v5"
-	"github.com/gorilla/websocket"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
 func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry SessionRegistry, sessionCache SessionCache, statusRegistry StatusRegistry, matchmaker Matchmaker, tracker Tracker, metrics Metrics, runtime *Runtime, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, pipeline *Pipeline) func(http.ResponseWriter, *http.Request) {
-	upgrader := &websocket.Upgrader{
-		ReadBufferSize:  config.GetSocket().ReadBufferSizeBytes,
-		WriteBufferSize: config.GetSocket().WriteBufferSizeBytes,
-		CheckOrigin:     func(r *http.Request) bool { return true },
-	}
+	readBufferSize := config.GetSocket().ReadBufferSizeBytes
+	writeBufferSize := config.GetSocket().WriteBufferSizeBytes
 
 	sessionIdGen := uuid.NewGenWithHWAF(func() (net.HardwareAddr, error) {
 		hash := NodeToHash(config.GetName())
@@ -85,9 +87,18 @@ func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry Sess
 		}
 
 		// Upgrade to WebSocket.
-		conn, err := upgrader.Upgrade(w, r, nil)
+		var session *sessionWS
+		hijackWriter := &wsHijackResponseWriter{ResponseWriter: w, readBufferSize: readBufferSize, writeBufferSize: writeBufferSize}
+		conn, err := websocket.Accept(hijackWriter, r, &websocket.AcceptOptions{
+			// Accept connections from any origin, clients authenticate with a session token rather than ambient credentials.
+			InsecureSkipVerify: true,
+			// Message compression is not negotiated, as before.
+			CompressionMode: websocket.CompressionDisabled,
+			// Pongs are only read once the session consumes the connection, by which point it has been assigned below.
+			OnPongReceived: func(context.Context, []byte) { session.resetKeepAlive() },
+		})
 		if err != nil {
-			// http.Error is invoked automatically from within the Upgrade function.
+			// http.Error is invoked automatically from within the Accept function.
 			logger.Debug("Could not upgrade to WebSocket", zap.Error(err))
 			return
 		}
@@ -95,15 +106,16 @@ func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry Sess
 		clientIP, clientPort := extractClientAddressFromRequest(logger, config, r)
 		status, _ := strconv.ParseBool(r.URL.Query().Get("status"))
 		sessionID := uuid.Must(sessionIdGen.NewV1())
-		// Mark the start of the session.
+		// Mark the start of the session, and its end once this handler returns, even if it panics.
 		metrics.CountWebsocketOpened(1)
+		defer metrics.CountWebsocketClosed(1)
 		headers := make(map[string][]string, len(r.Header))
 		for k, v := range r.Header {
 			headers[k] = slices.Clone(v)
 		}
 
 		// Wrap the connection for application handling.
-		session := NewSessionWS(logger, config, format, sessionID, userID, username, tokenId, headers, vars, expiry, issuedAt, clientIP, clientPort, lang, protojsonMarshaler, protojsonUnmarshaler, conn, sessionRegistry, statusRegistry, matchmaker, tracker, metrics, pipeline, runtime)
+		session = NewSessionWS(logger, config, format, sessionID, userID, username, tokenId, headers, vars, expiry, issuedAt, clientIP, clientPort, lang, protojsonMarshaler, protojsonUnmarshaler, conn, hijackWriter.abortConn, sessionRegistry, statusRegistry, matchmaker, tracker, metrics, pipeline, runtime)
 
 		// Add to the session registry.
 		sessionRegistry.Add(session)
@@ -134,8 +146,66 @@ func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry Sess
 
 		// Allow the server to begin processing incoming messages from this session.
 		session.Consume()
-
-		// Mark the end of the session.
-		metrics.CountWebsocketClosed(1)
 	}
+}
+
+// wsHijackResponseWriter keeps a reference to the network connection taken over by the WebSocket handshake, and gives
+// it buffers of the configured sizes.
+//
+// The WebSocket library does not expose the connection it hijacks. Holding on to it lets a session abort the connection
+// at any time, including during a close handshake, where the library would otherwise only give up once its own fixed
+// internal timeouts expire.
+type wsHijackResponseWriter struct {
+	http.ResponseWriter
+	readBufferSize  int
+	writeBufferSize int
+
+	// The connection to close when aborting. For TLS this is the connection underneath, so an abort never waits to
+	// send a TLS close notification to a client that is likely not reading.
+	abortConn net.Conn
+}
+
+// Unwrap lets http.ResponseController reach the original http.ResponseWriter.
+func (w *wsHijackResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *wsHijackResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+
+	w.abortConn = conn
+	if tlsConn, ok := conn.(*tls.Conn); ok {
+		w.abortConn = tlsConn.NetConn()
+	}
+
+	if brw.Reader.Size() != w.readBufferSize {
+		brw.Reader = resizeBufferedReader(brw.Reader, conn, w.readBufferSize)
+	}
+	// Nothing is left buffered for writing once the handshake response has been flushed during the hijack.
+	if brw.Writer.Size() != w.writeBufferSize && brw.Writer.Buffered() == 0 {
+		brw.Writer = bufio.NewWriterSize(conn, w.writeBufferSize)
+	}
+
+	return conn, brw, nil
+}
+
+// resizeBufferedReader returns a reader of the given size over conn, carrying over any bytes the client sent right after
+// its handshake request which are already buffered in br. They are moved into the buffer of the new reader itself, as the
+// WebSocket library only preserves bytes buffered by the reader it is handed.
+func resizeBufferedReader(br *bufio.Reader, conn net.Conn, size int) *bufio.Reader {
+	pending := br.Buffered()
+	if pending == 0 {
+		return bufio.NewReaderSize(conn, size)
+	}
+
+	b, _ := br.Peek(pending)
+	resized := bufio.NewReaderSize(io.MultiReader(bytes.NewReader(b), conn), max(size, pending))
+	// The pending bytes are returned by the first read from the underlying reader, so this never reads from conn.
+	if _, err := resized.Peek(pending); err != nil {
+		return br
+	}
+	return resized
 }

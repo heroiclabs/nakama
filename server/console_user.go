@@ -15,14 +15,11 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -97,33 +94,6 @@ func (s *ConsoleServer) AddUser(ctx context.Context, in *console.AddUserRequest)
 	in.Email = strings.ToLower(in.Email)
 	if err := validateConsoleUserACLGrant(creatorRole, acl.New(in.Acl)); err != nil {
 		return nil, err
-	}
-
-	inviterUsername := ctx.Value(ctxConsoleUsernameKey{}).(string)
-	inviterEmail := ctx.Value(ctxConsoleEmailKey{}).(string)
-	payload := map[string]any{
-		"email":            in.Email,
-		"username":         in.Username,
-		"cookie":           s.cookie,
-		"inviter_username": inviterUsername,
-		"inviter_email":    inviterEmail,
-		"newsletter":       in.NewsletterSubscription,
-	}
-
-	if payloadJson, err := json.Marshal(payload); err != nil {
-		logger.Debug("Failed to create newsletter request payload.", zap.Error(err))
-	} else {
-		if req, err := http.NewRequest(http.MethodPost, "https://cloud.heroiclabs.com/v1/nakama-newsletter/subscribe", bytes.NewBuffer(payloadJson)); err != nil {
-			logger.Debug("Failed to create newsletter request.", zap.Error(err))
-		} else {
-			req.Header.Set("Content-Type", "application/json")
-			if resp, err := s.httpClient.Do(req); err != nil {
-				logger.Debug("Failed to add newsletter subscription.", zap.Error(err))
-			} else {
-				defer resp.Body.Close()
-				logger.Debug("Added newsletter subscription.", zap.Int("status", resp.StatusCode))
-			}
-		}
 	}
 
 	user, err := s.dbInsertConsoleUser(ctx, logger, in)

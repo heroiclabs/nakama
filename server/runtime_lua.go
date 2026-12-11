@@ -1957,11 +1957,11 @@ func (rp *RuntimeProviderLua) MatchmakerMatched(ctx context.Context, entries []*
 		matchIDString := retValue.String()
 
 		// Validate the match ID.
-		matchIDComponents := strings.SplitN(matchIDString, ".", 2)
-		if len(matchIDComponents) != 2 {
+		matchID, _, valid := strings.Cut(matchIDString, ".")
+		if !valid {
 			return "", false, errors.New("Invalid return value from runtime Matchmaker Matched hook, not a valid match ID.")
 		}
-		_, err = uuid.FromString(matchIDComponents[0])
+		_, err = uuid.FromString(matchID)
 		if err != nil {
 			return "", false, errors.New("Invalid return value from runtime Matchmaker Matched hook, not a valid match ID.")
 		}
@@ -2669,11 +2669,8 @@ func clearFnError(fnErr error, rp *RuntimeProviderLua, lf *lua.LFunction) error 
 		msg := apiErr.Object.String()
 		if strings.HasPrefix(msg, lf.Proto.SourceName) {
 			msg = msg[len(lf.Proto.SourceName):]
-			msgParts := strings.SplitN(msg, ": ", 2)
-			if len(msgParts) == 2 {
-				msg = msgParts[1]
-			} else {
-				msg = msgParts[0]
+			if _, rest, found := strings.Cut(msg, ": "); found {
+				msg = rest
 			}
 		}
 		return errors.New(msg)

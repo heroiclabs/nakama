@@ -803,16 +803,17 @@ func BanGroupUsers(ctx context.Context, logger *zap.Logger, db *sql.DB, tracker 
 	}
 	ts := time.Now().UTC()
 	var messages []*api.ChannelMessage
-	kicked := make(map[uuid.UUID]struct{}, len(userIDs))
+	var kicked map[uuid.UUID]struct{}
 
 	if err := ExecuteInTx(ctx, db, func(tx *sql.Tx) error {
-		// If the transaction is retried ensure we wipe any messages that may have been prepared by previous attempts.
+		// If the transaction is retried ensure we wipe any messages and kicked users that may have been prepared by previous attempts.
 		messages = make([]*api.ChannelMessage, 0, len(userIDs))
-		// Base position to use for new banned edges; offset per user so multiple bans in one call do not collide on (source_id, state, position).
-		basePosition := time.Now().UTC().UnixNano()
+		kicked = make(map[uuid.UUID]struct{}, len(userIDs))
+		// Position to use for new banned edges.
+		// Add to it for every ban to have a unique position.
+		positionBase := time.Now().UTC().UnixNano()
 
 		for i, uid := range userIDs {
-			position := basePosition + int64(i)
 			// Shouldn't ban self.
 			if uid == caller {
 				continue
@@ -868,9 +869,9 @@ RETURNING state`
 
 			query = `
 INSERT INTO group_edge (position, state, source_id, destination_id) VALUES ($1, $2, $3, $4)
-ON CONFLICT (source_id, state, position) DO
-UPDATE SET state = $2, update_time = now()`
-			_, err := tx.ExecContext(ctx, query, position, BANNED_CODE, groupID, uid)
+ON CONFLICT (source_id, destination_id) DO
+UPDATE SET state = $2, position = $1, update_time = now()`
+			_, err := tx.ExecContext(ctx, query, positionBase+int64(i), BANNED_CODE, groupID, uid)
 			if err != nil {
 				logger.Debug("Could not add banned relationship in group_edge.", zap.Error(err), zap.String("group_id", groupID.String()), zap.String("user_id", uid.String()))
 				return err

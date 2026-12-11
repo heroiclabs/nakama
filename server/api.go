@@ -15,17 +15,12 @@
 package server
 
 import (
-	"compress/flate"
-	"compress/gzip"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
-	"math"
 	"net"
 	"net/http"
 	"slices"
@@ -42,11 +37,11 @@ import (
 	"github.com/heroiclabs/nakama/v3/apigrpc"
 	"github.com/heroiclabs/nakama/v3/internal/ctxkeys"
 	"github.com/heroiclabs/nakama/v3/social"
+	"github.com/klauspost/compress/gzhttp"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 	_ "google.golang.org/grpc/encoding/gzip" // enable gzip compression on server for grpc
 	"google.golang.org/grpc/grpclog"
 	"google.golang.org/grpc/metadata"
@@ -108,17 +103,19 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		gatewayContextTimeoutMs = fmt.Sprintf("%vm", config.GetSocket().IdleTimeoutMs)
 	}
 
+	apiInterceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		ctx = contextWithTraceId(ctx)
+		ctx, err := securityInterceptorFunc(logger, config, sessionCache, ctx, req, info)
+		if err != nil {
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+
 	serverOpts := []grpc.ServerOption{
 		grpc.StatsHandler(&MetricsGrpcHandler{MetricsFn: metrics.Api, Metrics: metrics}),
 		grpc.MaxRecvMsgSize(int(config.GetSocket().MaxRequestSizeBytes)),
-		grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
-			ctx, err := securityInterceptorFunc(logger, config, sessionCache, ctx, req, info)
-			if err != nil {
-				return nil, err
-			}
-			return handler(ctx, req)
-		}),
+		grpc.UnaryInterceptor(apiInterceptor),
 	}
 	if config.GetSocket().TLSCert != nil {
 		serverOpts = append(serverOpts, grpc.Creds(credentials.NewServerTLSFromCert(&config.GetSocket().TLSCert[0])))
@@ -170,7 +167,6 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	}()
 
 	// Register and start GRPC Gateway server.
-	// Should start after GRPC server itself because RegisterNakamaHandlerFromEndpoint below tries to dial GRPC.
 	ctx := context.Background()
 	grpcGateway := grpcgw.NewServeMux(
 		grpcgw.WithErrorHandler(handleHTTPError),
@@ -200,34 +196,11 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 			},
 		}),
 	)
-	dialAddr := fmt.Sprintf("127.0.0.1:%d", config.GetSocket().Port-1)
-	if config.GetSocket().Address != "" {
-		dialAddr = fmt.Sprintf("%v:%d", config.GetSocket().Address, config.GetSocket().Port-1)
-	}
-	dialOpts := []grpc.DialOption{
-		grpc.WithDefaultCallOptions(
-			grpc.MaxCallSendMsgSize(int(config.GetSocket().MaxRequestSizeBytes)),
-			grpc.MaxCallRecvMsgSize(math.MaxInt32),
-		),
-		//grpc.WithStatsHandler(&ocgrpc.ClientHandler{}),
-	}
-	if config.GetSocket().TLSCert != nil {
-		// GRPC-Gateway only ever dials 127.0.0.1 so we can be lenient on server certificate validation.
-		certPool := x509.NewCertPool()
-		if !certPool.AppendCertsFromPEM(config.GetSocket().CertPEMBlock) {
-			startupLogger.Fatal("Failed to load PEM certificate from socket SSL certificate file")
-		}
-		cert := credentials.NewTLS(&tls.Config{RootCAs: certPool, InsecureSkipVerify: true})
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(cert))
-	} else {
-		dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
-	if err := apigrpc.RegisterNakamaHandlerFromEndpoint(ctx, grpcGateway, dialAddr, dialOpts); err != nil {
+
+	localConn := newLocalGatewayClientConn(logger, apigrpc.Nakama_ServiceDesc, s, apiInterceptor, metrics.Api, int(config.GetSocket().MaxRequestSizeBytes))
+	if err := apigrpc.RegisterNakamaHandlerClient(ctx, grpcGateway, apigrpc.NewNakamaClient(localConn)); err != nil {
 		startupLogger.Fatal("API server gateway registration failed", zap.Error(err))
 	}
-	//if err := apigrpc.RegisterNakamaHandlerServer(ctx, grpcGateway, s); err != nil {
-	//	startupLogger.Fatal("API server gateway registration failed", zap.Error(err))
-	//}
 
 	grpcGatewayRouter := mux.NewRouter()
 	// Special case routes. Do NOT enable compression on WebSocket route, it results in "http: response.Write on hijacked connection" errors.
@@ -257,26 +230,11 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	}
 	grpcGatewayMux.NewRoute().Handler(grpcGateway)
 
-	// Enable stats recording on all request paths except:
-	// "/" is not tracked at all.
-	// "/ws" implements its own separate tracking.
-	//handlerWithStats := &ochttp.Handler{
-	//	Handler:          grpcGatewayMux,
-	//	IsPublicEndpoint: true,
-	//}
-
 	// Default to passing request to GRPC Gateway.
-	// Enable max size check on requests coming arriving the gateway.
-	// Enable compression on responses sent by the gateway.
-	// Enable decompression on requests received by the gateway.
-	handlerWithDecompressRequest := decompressHandler(logger, grpcGatewayMux)
-	handlerWithCompressResponse := compressHandler(handlerWithDecompressRequest)
-	maxMessageSizeBytes := config.GetSocket().MaxRequestSizeBytes
-	handlerWithMaxBody := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check max body size before decompressing incoming request body.
-		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
-		handlerWithCompressResponse.ServeHTTP(w, r)
-	})
+	handlerWithCompression, err := newGatewayCompressionHandler(config.GetSocket().ResponseCompressionMinBytes, config.GetSocket().MaxRequestSizeBytes, grpcGatewayMux)
+	if err != nil {
+		startupLogger.Fatal("Failed to create compression handler", zap.Error(err))
+	}
 	grpcGatewayRouter.NewRoute().HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Ensure some request headers have required values.
 		// Override any value set by the client if needed.
@@ -286,7 +244,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		w.Header().Add("Cache-Control", "no-store, no-cache, must-revalidate")
 
 		// Allow GRPC Gateway to handle the request.
-		handlerWithMaxBody.ServeHTTP(w, r)
+		handlerWithCompression.ServeHTTP(w, r)
 	})
 
 	// Enable CORS on all requests.
@@ -346,12 +304,43 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 }
 
 func (s *ApiServer) Stop() {
-	// 1. Stop GRPC Gateway server first as it sits above GRPC server. This also closes the underlying listener.
+	// 1. Stop GRPC Gateway server. This also closes the underlying listener.
 	if err := s.grpcGatewayServer.Shutdown(context.Background()); err != nil {
 		s.logger.Error("API server gateway listener shutdown failed", zap.Error(err))
 	}
 	// 2. Stop GRPC server. This also closes the underlying listener.
 	s.grpcServer.GracefulStop()
+}
+
+// newGatewayCompressionHandler compresses responses sent by the gateway and decompresses requests received by it,
+// checking the request body size limit both before and after decompression.
+func newGatewayCompressionHandler(minSizeBytes int, maxBodySizeBytes int64, next http.Handler) (http.Handler, error) {
+	compressionWrapper, err := gzhttp.NewWrapper(gzhttp.MinSize(minSizeBytes), gzhttp.AllowCompressedRequests(true))
+	if err != nil {
+		return nil, err
+	}
+
+	handlerWithMaxBodyPostDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Decompressors are only returned to their pool when the decompressed request body is closed.
+		defer r.Body.Close()
+		// Check max body size after decompressing incoming request body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodySizeBytes)
+		next.ServeHTTP(w, r)
+	})
+	handlerWithCompressDecompressRequest := compressionWrapper(handlerWithMaxBodyPostDecompression)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Check max body size before decompressing incoming request body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodySizeBytes)
+		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
+	}), nil
+}
+
+// contextWithTraceId keeps any trace ID already on the context, such as the one set for a gateway HTTP request.
+func contextWithTraceId(ctx context.Context) context.Context {
+	if traceId, ok := ctx.Value(ctxTraceId{}).(string); ok && traceId != "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
 }
 
 func (s *ApiServer) Healthcheck(ctx context.Context, in *emptypb.Empty) (*emptypb.Empty, error) {
@@ -527,9 +516,9 @@ func parseBearerAuth(hmacSecretByte []byte, auth string) (userID uuid.UUID, user
 }
 
 func parseToken(hmacSecretByte []byte, tokenString string) (userID uuid.UUID, username string, vars map[string]string, exp int64, tokenId string, issuedAt int64, ok bool) {
-	jwtToken, err := jwt.ParseWithClaims(tokenString, &SessionTokenClaims{}, func(token *jwt.Token) (any, error) {
+	jwtToken, err := jwtParserWithRestrictions.ParseWithClaims(tokenString, &SessionTokenClaims{}, func(token *jwt.Token) (any, error) {
 		return hmacSecretByte, nil
-	}, jwt.WithExpirationRequired(), jwt.WithValidMethods([]string{"HS256"}))
+	})
 	if err != nil {
 		return
 	}
@@ -544,144 +533,16 @@ func parseToken(hmacSecretByte []byte, tokenString string) (userID uuid.UUID, us
 	return userID, claims.Username, claims.Vars, claims.ExpiresAt, claims.TokenId, claims.IssuedAt, true
 }
 
-func compressHandler(h http.Handler) http.Handler {
-	const (
-		gzipEncoding  = "gzip"
-		flateEncoding = "deflate"
-	)
-
-	gzipPool := &sync.Pool{
-		New: func() any {
-			w, _ := gzip.NewWriterLevel(io.Discard, gzip.DefaultCompression)
-			return w
-		},
-	}
-	flatePool := &sync.Pool{
-		New: func() any {
-			w, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-			return w
-		},
-	}
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Add("Vary", "Accept-Encoding")
-
-		var encoding string
-		for enc := range strings.SplitSeq(r.Header.Get("Accept-Encoding"), ",") {
-			enc = strings.TrimSpace(enc)
-			if enc == gzipEncoding || enc == flateEncoding {
-				encoding = enc
-				break
-			}
-		}
-		if encoding == "" || r.Header.Get("Upgrade") != "" {
-			h.ServeHTTP(w, r)
-			return
-		}
-
-		var encWriter compressEncoder
-		if encoding == gzipEncoding {
-			gz := gzipPool.Get().(*gzip.Writer)
-			gz.Reset(w)
-			defer func() {
-				_ = gz.Close()
-				gz.Reset(io.Discard)
-				gzipPool.Put(gz)
-			}()
-			encWriter = gz
-		} else {
-			fl := flatePool.Get().(*flate.Writer)
-			fl.Reset(w)
-			defer func() {
-				_ = fl.Close()
-				fl.Reset(io.Discard)
-				flatePool.Put(fl)
-			}()
-			encWriter = fl
-		}
-
-		w.Header().Set("Content-Encoding", encoding)
-		r.Header.Del("Accept-Encoding")
-
-		h.ServeHTTP(&compressResponseWriter{w: w, enc: encWriter}, r)
-	})
-}
-
-type compressEncoder interface {
-	io.Writer
-	Flush() error
-}
-
-type compressResponseWriter struct {
-	w   http.ResponseWriter
-	enc compressEncoder
-}
-
-func (c *compressResponseWriter) Header() http.Header { return c.w.Header() }
-
-func (c *compressResponseWriter) WriteHeader(code int) {
-	c.w.Header().Del("Content-Length")
-	c.w.WriteHeader(code)
-}
-
-func (c *compressResponseWriter) Write(b []byte) (int, error) {
-	h := c.w.Header()
-	if h.Get("Content-Type") == "" {
-		h.Set("Content-Type", http.DetectContentType(b))
-	}
-	h.Del("Content-Length")
-	return c.enc.Write(b)
-}
-
-func (c *compressResponseWriter) ReadFrom(r io.Reader) (int64, error) {
-	return io.Copy(c.enc, r)
-}
-
-func (c *compressResponseWriter) Flush() {
-	_ = c.enc.Flush()
-	if f, ok := c.w.(http.Flusher); ok {
-		f.Flush()
-	}
-}
-
-func decompressHandler(logger *zap.Logger, h http.Handler) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		switch r.Header.Get("Content-Encoding") {
-		case "gzip":
-			gr, err := gzip.NewReader(r.Body)
-			if err != nil {
-				logger.Debug("Error processing gzip request body, attempting to read uncompressed", zap.Error(err))
-				break
-			}
-			r.Body = gr
-		case "deflate":
-			r.Body = flate.NewReader(r.Body)
-		default:
-			// No request compression.
-		}
-		h.ServeHTTP(w, r)
-	}
-}
-
 func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx context.Context) (string, string) {
 	var candidateAddresses []string
 	md, _ := metadata.FromIncomingContext(ctx)
-	if ips := md.Get("x-forwarded-for"); len(ips) > 0 {
-		// Look for gRPC-Gateway / LB header.
-		candidateAddresses = strings.Split(ips[0], ",")
-		// Handle grpc-gateway loopback peer
-		if len(candidateAddresses) > 1 {
-			if peerInfo, ok := peer.FromContext(ctx); ok {
-				if host, _, err := net.SplitHostPort(peerInfo.Addr.String()); err == nil {
-					if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
-						candidateAddresses = candidateAddresses[:len(candidateAddresses)-1]
-					}
-				}
-			}
-		}
-	} else if peerInfo, ok := peer.FromContext(ctx); ok {
-		// If missing, try to look up gRPC peer info.
-		candidateAddresses = []string{peerInfo.Addr.String()}
+	for _, ips := range md.Get("x-forwarded-for") {
+		// Addresses forwarded by proxies, including the HTTP client address the gRPC-Gateway appends.
+		candidateAddresses = append(candidateAddresses, strings.Split(ips, ",")...)
+	}
+	if peerInfo, ok := peer.FromContext(ctx); ok {
+		// A direct gRPC connection. The connected peer is the last hop, after any addresses it forwarded.
+		candidateAddresses = append(candidateAddresses, peerInfo.Addr.String())
 	}
 
 	return extractClientAddress(logger, config, candidateAddresses, ctx, "context")
@@ -689,13 +550,12 @@ func extractClientAddressFromContext(logger *zap.Logger, config Config, ctx cont
 
 func extractClientAddressFromRequest(logger *zap.Logger, config Config, r *http.Request) (string, string) {
 	var candidateAddresses []string
-	if ips := r.Header.Get("x-forwarded-for"); len(ips) > 0 {
-		// Look for a LB header.
-		candidateAddresses = strings.Split(ips, ",")
-	} else {
-		// If missing, fall back to the remote address.
-		candidateAddresses = []string{r.RemoteAddr}
+	for _, ips := range r.Header.Values("X-Forwarded-For") {
+		// Addresses forwarded by proxies.
+		candidateAddresses = append(candidateAddresses, strings.Split(ips, ",")...)
 	}
+	// The connected peer is the last hop, after any addresses it forwarded, as the gRPC-Gateway also records it.
+	candidateAddresses = append(candidateAddresses, r.RemoteAddr)
 
 	return extractClientAddress(logger, config, candidateAddresses, r, "request")
 }
