@@ -808,10 +808,11 @@ func BanGroupUsers(ctx context.Context, logger *zap.Logger, db *sql.DB, tracker 
 	if err := ExecuteInTx(ctx, db, func(tx *sql.Tx) error {
 		// If the transaction is retried ensure we wipe any messages that may have been prepared by previous attempts.
 		messages = make([]*api.ChannelMessage, 0, len(userIDs))
-		// Position to use for new banned edges.
-		position := time.Now().UTC().UnixNano()
+		// Base position to use for new banned edges; offset per user so multiple bans in one call do not collide on (source_id, state, position).
+		basePosition := time.Now().UTC().UnixNano()
 
-		for _, uid := range userIDs {
+		for i, uid := range userIDs {
+			position := basePosition + int64(i)
 			// Shouldn't ban self.
 			if uid == caller {
 				continue
