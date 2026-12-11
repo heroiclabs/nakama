@@ -43,6 +43,7 @@ var (
 	internalServerErrorBytes = []byte(`{"error":"Internal Server Error","message":"Internal Server Error","code":13}`)
 	badJSONBytes             = []byte(`{"error":"json: cannot unmarshal object into Go value of type string","message":"json: cannot unmarshal object into Go value of type string","code":3}`)
 	requestBodyTooLargeBytes = []byte(`{"code":3, "message":"http: request body too large"}`)
+	requestBodyInvalidBytes  = []byte(`{"error":"Request body invalid","message":"Request body invalid","code":3}`)
 )
 
 func (s *ApiServer) RpcFuncHttp(w http.ResponseWriter, r *http.Request) {
@@ -168,10 +169,10 @@ func (s *ApiServer) RpcFuncHttp(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			// Other error reading request body.
+			// Other error reading request body, such as a malformed compressed body.
 			w.Header().Set("content-type", "application/json")
-			w.WriteHeader(http.StatusInternalServerError)
-			sentBytes, err = w.Write(internalServerErrorBytes)
+			w.WriteHeader(http.StatusBadRequest)
+			sentBytes, err = w.Write(requestBodyInvalidBytes)
 			if err != nil {
 				logger.Debug("Error writing response to client", zap.Error(err))
 			}

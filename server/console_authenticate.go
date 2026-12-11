@@ -260,7 +260,8 @@ func (s *ConsoleServer) Authenticate(ctx context.Context, in *console.Authentica
 		return nil, err
 	}
 
-	// Clear failed attempts only once both the password and any MFA code have been verified, and remember the address.
+	// Clear the account's failed attempts only once both the password and any MFA code have been verified, and remember
+	// the address.
 	s.loginAttemptCache.Reset(uname, ip)
 
 	if mfaRequired && !mfaEnabled {

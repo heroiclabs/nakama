@@ -124,7 +124,7 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 			return false, nil
 		}
 	case *rtapi.MatchJoin_Token:
-		token, err := jwtParser.Parse(incoming.GetToken(), func(token *jwt.Token) (any, error) {
+		token, err := jwtParserWithRestrictions.Parse(incoming.GetToken(), func(token *jwt.Token) (any, error) {
 			if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
 				return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
 			}
@@ -145,7 +145,15 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 			}}}, true)
 			return false, nil
 		}
-		matchIDString = claims["mid"].(string)
+		// Session tokens are signed with the same key, but carry no match ID.
+		matchIDString, ok = claims["mid"].(string)
+		if !ok {
+			_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
+				Code:    int32(rtapi.Error_BAD_INPUT),
+				Message: "Invalid match token",
+			}}}, true)
+			return false, nil
+		}
 		// Validate the match ID.
 		var matchIDStr string
 		var valid bool

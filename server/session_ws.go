@@ -51,6 +51,9 @@ var (
 
 const sessionWSReadBufferPoolMaxCap = 64 * 1024
 
+// The configured close ack wait is capped at the time the WebSocket library itself waits for a close acknowledgement.
+const sessionWSMaxCloseAckWait = 5 * time.Second
+
 func releaseSessionWSReadBuffer(buf *bytes.Buffer) {
 	if buf.Cap() > sessionWSReadBufferPoolMaxCap {
 		return
@@ -150,7 +153,7 @@ func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessi
 		pingPeriodDuration:   time.Duration(config.GetSocket().PingPeriodMs) * time.Millisecond,
 		pongWaitDuration:     time.Duration(config.GetSocket().PongWaitMs) * time.Millisecond,
 		writeWaitDuration:    time.Duration(config.GetSocket().WriteWaitMs) * time.Millisecond,
-		closeAckWaitDuration: time.Duration(config.GetSocket().CloseAckWaitMs) * time.Millisecond,
+		closeAckWaitDuration: min(time.Duration(config.GetSocket().CloseAckWaitMs)*time.Millisecond, sessionWSMaxCloseAckWait),
 		pingBackoffThreshold: config.GetSocket().PingBackoffThreshold,
 
 		sessionRegistry: sessionRegistry,
@@ -274,6 +277,12 @@ IncomingLoop:
 			break
 		}
 
+		if s.stopped.Load() {
+			// The server is closing the session, with its own reason, so nothing more from the client is processed.
+			releaseSessionWSReadBuffer(buf)
+			break
+		}
+
 		if messageType != s.wsMessageType {
 			releaseSessionWSReadBuffer(buf)
 			// Expected text but received binary, or expected binary but received text.
@@ -310,13 +319,13 @@ IncomingLoop:
 
 		switch request.Cid {
 		case "":
-			if !s.pipeline.ProcessRequest(s.logger, s, request) {
+			if !s.processRequest(s.logger, request) {
 				reason = "error processing message"
 				break IncomingLoop
 			}
 		default:
 			requestLogger := s.logger.With(zap.String("cid", request.Cid))
-			if !s.pipeline.ProcessRequest(requestLogger, s, request) {
+			if !s.processRequest(requestLogger, request) {
 				reason = "error processing message"
 				break IncomingLoop
 			}
@@ -332,6 +341,19 @@ IncomingLoop:
 	}
 
 	s.close(reason, runtime.PresenceReasonDisconnect, !readFailed)
+}
+
+// processRequest processes a message received from the client, and reports whether the session should stay open. A panic
+// while processing is reported as a failure, so the session closes and cleans up straight away, rather than staying
+// connected until it times out.
+func (s *sessionWS) processRequest(logger *zap.Logger, request *rtapi.Envelope) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("Panic while processing message", zap.Any("panic", r), zap.Stack("stack"))
+			ok = false
+		}
+	}()
+	return s.pipeline.ProcessRequest(logger, s, request)
 }
 
 // readErrorReason classifies an error returned while reading from the client, and returns the reason to close the
@@ -484,7 +506,8 @@ OutgoingLoop:
 		}
 	}
 
-	s.Close(reason, runtime.PresenceReasonDisconnect)
+	// The write failed, so the connection cannot deliver final messages or a close handshake either.
+	s.close(reason, runtime.PresenceReasonDisconnect, false)
 }
 
 func (s *sessionWS) Format() SessionFormat {
@@ -595,7 +618,7 @@ func (s *sessionWS) close(msg string, reason runtime.PresenceReason, connUsable 
 	// Wait for any queued message write still in progress, which the write wait bounds. With the session stopped no
 	// further queued messages are written, so final messages are always the last ones the client receives.
 	s.writeMu.Lock()
-	// A connection that is aborted, failed to write, or is unusable, can no longer deliver anything to the client.
+	// A connection that is aborted, or failed to read or write, can no longer deliver anything to the client.
 	deliverable := connUsable && s.abortCause() == nil
 
 	// Send final messages, if any are specified.

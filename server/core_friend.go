@@ -349,8 +349,7 @@ func ListFriendsOfFriends(ctx context.Context, logger *zap.Logger, db *sql.DB, s
 	// Grab all friends
 	query := `SELECT destination_id FROM user_edge
 WHERE source_id = $1
-AND state = 0
-ORDER BY destination_id`
+AND state = 0`
 	friendsRows, err := db.QueryContext(ctx, query, userID)
 	if err != nil {
 		logger.Error("Could not list friends of friends.", zap.Error(err))
@@ -366,6 +365,10 @@ ORDER BY destination_id`
 			return nil, err
 		}
 		friends = append(friends, friendId)
+	}
+	if err = friendsRows.Err(); err != nil {
+		logger.Error("Error scanning friends.", zap.Error(err))
+		return nil, err
 	}
 	_ = friendsRows.Close()
 

@@ -106,8 +106,9 @@ func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry Sess
 		clientIP, clientPort := extractClientAddressFromRequest(logger, config, r)
 		status, _ := strconv.ParseBool(r.URL.Query().Get("status"))
 		sessionID := uuid.Must(sessionIdGen.NewV1())
-		// Mark the start of the session.
+		// Mark the start of the session, and its end once this handler returns, even if it panics.
 		metrics.CountWebsocketOpened(1)
+		defer metrics.CountWebsocketClosed(1)
 		headers := make(map[string][]string, len(r.Header))
 		for k, v := range r.Header {
 			headers[k] = slices.Clone(v)
@@ -145,9 +146,6 @@ func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry Sess
 
 		// Allow the server to begin processing incoming messages from this session.
 		session.Consume()
-
-		// Mark the end of the session.
-		metrics.CountWebsocketClosed(1)
 	}
 }
 

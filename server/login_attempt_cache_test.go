@@ -403,15 +403,31 @@ func TestLoginAttemptCacheIpLockout(t *testing.T) {
 		assert.NotZero(t, fail(cache, 1), "recent failures reach the limit")
 	})
 
-	t.Run("a successful login clears the address's failures", func(t *testing.T) {
+	t.Run("a successful login keeps the address's failures", func(t *testing.T) {
 		cache, _, _ := newLoginAttemptCacheWithClock(t)
-		// The account last logged in from this address, so the login takes the fast path when nothing needs clearing.
+		fail(cache, maxAttemptsIp-2)
+		// The first login is from an address new to the account, the second takes the fast path as it repeats the
+		// account's most recent address.
 		cache.Reset("admin", ip)
-		fail(cache, maxAttemptsIp-1)
+		require.Zero(t, fail(cache, 1))
 		cache.Reset("admin", ip)
 
-		require.Zero(t, fail(cache, maxAttemptsIp-1), "failures before the login no longer count")
-		assert.NotZero(t, fail(cache, 1), "failures after the login reach the limit")
+		assert.NotZero(t, fail(cache, 1), "failures before the logins still count")
+	})
+
+	t.Run("a successful login with account failures keeps the address's failures", func(t *testing.T) {
+		cache, _, _ := newLoginAttemptCacheWithClock(t)
+		cache.Reset("admin", ip)
+		for range maxAttemptsIp - 1 {
+			cache.Add("admin", ip)
+		}
+		cache.Reset("admin", ip)
+
+		cache.RLock()
+		_, accountTracked := cache.accountCache["admin"]
+		cache.RUnlock()
+		assert.False(t, accountTracked, "account failures cleared")
+		assert.NotZero(t, fail(cache, 1), "address failures still count")
 	})
 
 	t.Run("a successful login keeps a lock already in place", func(t *testing.T) {

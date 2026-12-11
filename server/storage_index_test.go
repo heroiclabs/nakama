@@ -16,7 +16,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -327,7 +329,9 @@ func TestLocalStorageIndex_List(t *testing.T) {
 		nilUid := uuid.Nil
 
 		u1 := uuid.Must(uuid.NewV4())
+		u2 := uuid.Must(uuid.NewV4())
 		InsertUser(t, db, u1)
+		InsertUser(t, db, u2)
 
 		indexName := "test_index_only"
 		collection := "test_collection"
@@ -373,7 +377,7 @@ func TestLocalStorageIndex_List(t *testing.T) {
 			},
 		}
 		so3 := &StorageOpWrite{
-			OwnerID: u1.String(),
+			OwnerID: u2.String(),
 			Object: &api.WriteStorageObject{
 				Collection: collection,
 				Key:        key,
@@ -820,17 +824,14 @@ func TestLocalStorageIndex_Delete(t *testing.T) {
 	}
 }
 
-// Writes passed out of their sorted order must still be indexed with their own version, on every write path.
-func TestLocalStorageIndex_WriteOutOfOrderIndexesOwnVersions(t *testing.T) {
-	db := NewDB(t)
-	defer db.Close()
+type storageWritePath struct {
+	name  string
+	write func(t *testing.T, storageIdx StorageIndex, ops StorageOpWrites) []*api.StorageObjectAck
+}
 
-	ctx := context.Background()
-
-	writePaths := []struct {
-		name  string
-		write func(t *testing.T, storageIdx StorageIndex, ops StorageOpWrites) []*api.StorageObjectAck
-	}{
+// storageWritePaths returns each way storage writes reach both the database and the storage index.
+func storageWritePaths(ctx context.Context, db *sql.DB) []storageWritePath {
+	return []storageWritePath{
 		{
 			name: "StorageWriteObjects",
 			write: func(t *testing.T, storageIdx StorageIndex, ops StorageOpWrites) []*api.StorageObjectAck {
@@ -848,8 +849,27 @@ func TestLocalStorageIndex_WriteOutOfOrderIndexesOwnVersions(t *testing.T) {
 			},
 		},
 	}
+}
 
-	for _, wp := range writePaths {
+// deleteStorageObjectsOnCleanup deletes the objects written by ops once the test ends.
+func deleteStorageObjectsOnCleanup(t *testing.T, db *sql.DB, storageIdx StorageIndex, ops StorageOpWrites) {
+	t.Cleanup(func() {
+		deletes := make(StorageOpDeletes, 0, len(ops))
+		for _, op := range ops {
+			deletes = append(deletes, &StorageOpDelete{OwnerID: op.OwnerID, ObjectID: &api.DeleteStorageObjectId{Collection: op.Object.Collection, Key: op.Object.Key}})
+		}
+		_, _ = StorageDeleteObjects(context.Background(), logger, db, storageIdx, true, deletes)
+	})
+}
+
+// Writes passed out of their sorted order must still be indexed with their own version, on every write path.
+func TestLocalStorageIndex_WriteOutOfOrderIndexesOwnVersions(t *testing.T) {
+	db := NewDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+
+	for _, wp := range storageWritePaths(ctx, db) {
 		t.Run(wp.name, func(t *testing.T) {
 			collection := GenerateString()
 			indexName := GenerateString()
@@ -864,13 +884,7 @@ func TestLocalStorageIndex_WriteOutOfOrderIndexesOwnVersions(t *testing.T) {
 				{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "b", Value: `{"n":2}`}},
 				{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "a", Value: `{"n":1}`}},
 			}
-			t.Cleanup(func() {
-				deletes := make(StorageOpDeletes, 0, len(ops))
-				for _, op := range ops {
-					deletes = append(deletes, &StorageOpDelete{OwnerID: op.OwnerID, ObjectID: &api.DeleteStorageObjectId{Collection: collection, Key: op.Object.Key}})
-				}
-				_, _ = StorageDeleteObjects(ctx, logger, db, storageIdx, true, deletes)
-			})
+			deleteStorageObjectsOnCleanup(t, db, storageIdx, ops)
 
 			acks := wp.write(t, storageIdx, ops)
 			require.Len(t, acks, len(ops))
@@ -888,6 +902,115 @@ func TestLocalStorageIndex_WriteOutOfOrderIndexesOwnVersions(t *testing.T) {
 				ack := ackByKey[obj.Key]
 				require.NotNil(t, ack, "unexpected key %q in index", obj.Key)
 				assert.Equal(t, ack.Version, obj.Version, "index version for key %q", obj.Key)
+			}
+		})
+	}
+}
+
+// Writes without permissions are stored with the default permissions, and must be indexed with them too.
+func TestLocalStorageIndex_WriteIndexesDefaultPermissions(t *testing.T) {
+	db := NewDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+
+	for _, wp := range storageWritePaths(ctx, db) {
+		t.Run(wp.name, func(t *testing.T) {
+			owner := uuid.Must(uuid.NewV4())
+			InsertUser(t, db, owner)
+			collection := GenerateString()
+			indexName := GenerateString()
+
+			storageIdx, err := NewLocalStorageIndex(logger, db, &StorageConfig{}, metrics)
+			require.NoError(t, err)
+			// Index only, so listing returns the permissions stored in the index rather than those read back from the database.
+			require.NoError(t, storageIdx.CreateIndex(ctx, indexName, collection, "", []string{"n"}, []string{}, 10, true))
+
+			ops := StorageOpWrites{
+				{OwnerID: owner.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "a", Value: `{"n":1}`}},
+			}
+			deleteStorageObjectsOnCleanup(t, db, storageIdx, ops)
+			wp.write(t, storageIdx, ops)
+
+			stored, err := StorageReadObjects(ctx, logger, db, uuid.Nil, []*api.ReadStorageObjectId{{Collection: collection, Key: "a", UserId: owner.String()}})
+			require.NoError(t, err)
+			require.Len(t, stored.Objects, 1)
+			require.EqualValues(t, 1, stored.Objects[0].PermissionRead, "stored read permission")
+			require.EqualValues(t, 1, stored.Objects[0].PermissionWrite, "stored write permission")
+
+			entries, _, err := storageIdx.List(ctx, owner, indexName, "", 10, []string{}, "")
+			require.NoError(t, err)
+			require.Len(t, entries.Objects, 1, "the owner can list an object only they can read")
+			assert.Equal(t, stored.Objects[0].PermissionRead, entries.Objects[0].PermissionRead, "indexed read permission")
+			assert.Equal(t, stored.Objects[0].PermissionWrite, entries.Objects[0].PermissionWrite, "indexed write permission")
+
+			entries, _, err = storageIdx.List(ctx, uuid.Must(uuid.NewV4()), indexName, "", 10, []string{}, "")
+			require.NoError(t, err)
+			assert.Empty(t, entries.Objects, "other users cannot list an object only its owner can read")
+		})
+	}
+}
+
+// Repeated writes to the same objects in one call, with more writes than sort.Sort keeps in input order, are
+// acknowledged in input order, and both the database and the index keep only the last write to each object.
+func TestLocalStorageIndex_WriteDuplicateObjects(t *testing.T) {
+	db := NewDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+
+	for _, wp := range storageWritePaths(ctx, db) {
+		t.Run(wp.name, func(t *testing.T) {
+			collection := GenerateString()
+			indexName := GenerateString()
+
+			storageIdx, err := NewLocalStorageIndex(logger, db, &StorageConfig{}, metrics)
+			require.NoError(t, err)
+			require.NoError(t, storageIdx.CreateIndex(ctx, indexName, collection, "", []string{"n"}, []string{}, 100, true))
+
+			// Every key written several times, each time in reverse of the order writes are executed in.
+			const keyCount, rounds = 10, 3
+			ops := make(StorageOpWrites, 0, keyCount*rounds)
+			for round := range rounds {
+				for k := keyCount - 1; k >= 0; k-- {
+					ops = append(ops, &StorageOpWrite{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{
+						Collection: collection,
+						Key:        fmt.Sprintf("k%02d", k),
+						Value:      fmt.Sprintf(`{"n":%d}`, round*keyCount+k),
+					}})
+				}
+			}
+			lastWrites := make(map[string]*StorageOpWrite, keyCount)
+			readIDs := make([]*api.ReadStorageObjectId, 0, keyCount)
+			for _, op := range ops {
+				if _, found := lastWrites[op.Object.Key]; !found {
+					readIDs = append(readIDs, &api.ReadStorageObjectId{Collection: collection, Key: op.Object.Key, UserId: op.OwnerID})
+				}
+				lastWrites[op.Object.Key] = op
+			}
+			deleteStorageObjectsOnCleanup(t, db, storageIdx, ops)
+
+			acks := wp.write(t, storageIdx, ops)
+			require.Len(t, acks, len(ops))
+			for i, ack := range acks {
+				assert.Equal(t, ops[i].Object.Key, ack.Key, "ack %d key", i)
+				assert.Equal(t, ops[i].expectedVersion(), ack.Version, "ack %d version", i)
+			}
+
+			stored, err := StorageReadObjects(ctx, logger, db, uuid.Nil, readIDs)
+			require.NoError(t, err)
+			require.Len(t, stored.Objects, keyCount)
+			for _, obj := range stored.Objects {
+				assert.JSONEq(t, lastWrites[obj.Key].Object.Value, obj.Value, "stored value for key %q", obj.Key)
+			}
+
+			entries, _, err := storageIdx.List(ctx, uuid.Nil, indexName, "", 100, []string{}, "")
+			require.NoError(t, err)
+			require.Len(t, entries.Objects, keyCount, "one index entry per object")
+			for _, obj := range entries.Objects {
+				last := lastWrites[obj.Key]
+				assert.JSONEq(t, last.Object.Value, obj.Value, "index value for key %q", obj.Key)
+				assert.Equal(t, last.expectedVersion(), obj.Version, "index version for key %q", obj.Key)
 			}
 		})
 	}

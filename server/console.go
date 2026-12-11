@@ -17,10 +17,10 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -41,7 +41,6 @@ import (
 	"github.com/heroiclabs/nakama/v3/console"
 	"github.com/heroiclabs/nakama/v3/console/acl"
 	"github.com/heroiclabs/nakama/v3/internal/satori"
-	"github.com/klauspost/compress/gzhttp"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -108,11 +107,6 @@ type ConsoleServer struct {
 }
 
 func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, config Config, tracker Tracker, router MessageRouter, streamManager StreamManager, metrics Metrics, sessionRegistry SessionRegistry, sessionCache SessionCache, consoleSessionCache SessionCache, loginAttemptCache LoginAttemptCache, statusRegistry StatusRegistry, statusHandler StatusHandler, runtimeInfo *RuntimeInfo, matchRegistry MatchRegistry, configWarnings map[string]string, serverVersion string, leaderboardCache LeaderboardCache, leaderboardRankCache LeaderboardRankCache, leaderboardScheduler LeaderboardScheduler, storageIndex StorageIndex, api *ApiServer, runtime *Runtime, cookie string, registerConsoleRouter func(*mux.Router)) *ConsoleServer {
-	gzipWrapper, err := gzhttp.NewWrapper(gzhttp.MinSize(config.GetConsole().ResponseCompressionMinBytes), gzhttp.AllowCompressedRequests(true))
-	if err != nil {
-		logger.Fatal("Failed to create gzip handler", zap.Error(err))
-	}
-
 	var gatewayContextTimeoutMs string
 	if config.GetConsole().IdleTimeoutMs > 500 {
 		// Ensure the GRPC Gateway timeout is just under the idle timeout (if possible) to ensure it has priority.
@@ -123,8 +117,7 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 
 	consoleInterceptor := chainUnaryInterceptors(
 		func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-			ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
-			return handler(ctx, req)
+			return handler(contextWithTraceId(ctx), req)
 		},
 		consoleAuthInterceptor(logger, config, consoleSessionCache, loginAttemptCache),
 		consoleAuditLogInterceptor(logger, db),
@@ -203,7 +196,7 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 		}),
 	)
 
-	localConn := newLocalGatewayClientConn(console.Console_ServiceDesc, s, consoleInterceptor, nil, int(config.GetConsole().MaxMessageSizeBytes))
+	localConn := newLocalGatewayClientConn(logger, console.Console_ServiceDesc, s, consoleInterceptor, nil, int(config.GetConsole().MaxMessageSizeBytes))
 	if err := console.RegisterConsoleHandlerClient(ctx, grpcGateway, console.NewConsoleClient(localConn)); err != nil {
 		startupLogger.Fatal("Console server gateway registration failed", zap.Error(err))
 	}
@@ -346,28 +339,17 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 		logger.Info("Registered custom console HTTP handler", zap.String("path_pattern", handler.PathPattern))
 	}
 
-	// Enable max size check on requests coming arriving the gateway.
-	// Enable compression on responses sent by the gateway.
-	// Enable decompression on requests received by the gateway.
-	maxMessageSizeBytes := config.GetConsole().MaxMessageSizeBytes
-	handlerWithMaxBodyPostDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check max body size after decompressing incoming request body.
-		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
-		grpcGateway.ServeHTTP(w, r)
-	})
-	handlerWithCompressDecompressRequest := gzipWrapper(handlerWithMaxBodyPostDecompression)
-	handlerWithMaxBodyPreDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check max body size before decompressing incoming request body.
-		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
-		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
-	})
+	handlerWithCompression, err := newGatewayCompressionHandler(config.GetConsole().ResponseCompressionMinBytes, config.GetConsole().MaxMessageSizeBytes, grpcGateway)
+	if err != nil {
+		startupLogger.Fatal("Failed to create compression handler", zap.Error(err))
+	}
 	grpcGatewayRouter.NewRoute().PathPrefix("/v2").HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Ensure some headers have required values.
 		// Override any value set by the client if needed.
 		r.Header.Set("Grpc-Timeout", gatewayContextTimeoutMs)
 
 		// Allow GRPC Gateway to handle the request.
-		handlerWithMaxBodyPreDecompression.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTraceId{}, uuid.Must(uuid.NewV4()).String())))
+		handlerWithCompression.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), ctxTraceId{}, uuid.Must(uuid.NewV4()).String())))
 	})
 	if err := registerDashboardHandlers(logger, grpcGatewayRouter); err != nil {
 		startupLogger.Fatal("Console dashboard registration failed", zap.Error(err))
@@ -535,7 +517,7 @@ func registerDashboardHandlers(logger *zap.Logger, router *mux.Router) error {
 
 func (s *ConsoleServer) Stop() {
 	s.ctxCancelFn()
-	// 1. Stop GRPC Gateway server first as it sits above GRPC server.
+	// 1. Stop GRPC Gateway server.
 	if err := s.grpcGatewayServer.Shutdown(context.Background()); err != nil {
 		s.logger.Error("Console server gateway listener shutdown failed", zap.Error(err))
 	}
@@ -619,22 +601,13 @@ func checkAuth(ctx context.Context, logger *zap.Logger, config Config, auth, pat
 	} else if strings.HasPrefix(auth, bearerPrefix) {
 		// Bearer token authentication.
 		tokenStr := auth[len(bearerPrefix):]
-		token, err := jwtParser.Parse(tokenStr, func(token *jwt.Token) (any, error) {
-			if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
-				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-			}
-			return []byte(config.GetConsole().SigningKey), nil
-		})
-		if err != nil {
-			// Token verification failed.
-			return ctx, status.Error(codes.Unauthenticated, "Token invalid.")
-		}
 		id, uname, email, userAcl, exp, ok, err := parseConsoleToken([]byte(config.GetConsole().SigningKey), tokenStr)
 		if err != nil {
-			logger.Error("Failed to parse token console jwt token.", zap.Error(err))
+			// Token verification failed.
+			logConsoleTokenParseError(logger, err)
 			return ctx, status.Error(codes.Unauthenticated, "Token invalid.")
 		}
-		if !ok || !token.Valid {
+		if !ok {
 			// The token or its claims are invalid.
 			return ctx, status.Error(codes.Unauthenticated, "Token invalid.")
 		}
@@ -701,22 +674,13 @@ func checkAuthCustom(r *http.Request, logger *zap.Logger, config Config, auth, m
 	} else if strings.HasPrefix(auth, bearerPrefix) {
 		// Bearer token authentication.
 		tokenStr := auth[len(bearerPrefix):]
-		token, err := jwtParser.Parse(tokenStr, func(token *jwt.Token) (any, error) {
-			if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
-				return nil, fmt.Errorf("unexpected signing method: %v", token.Header["alg"])
-			}
-			return []byte(config.GetConsole().SigningKey), nil
-		})
-		if err != nil {
-			// Token verification failed.
-			return r, false, http.StatusUnauthorized, `{"error":"Token invalid.","message":"Token invalid.","code":16}`
-		}
 		id, uname, email, userAcl, exp, ok, err := parseConsoleToken([]byte(config.GetConsole().SigningKey), tokenStr)
 		if err != nil {
-			logger.Error("Failed to parse token console jwt token.", zap.Error(err))
+			// Token verification failed.
+			logConsoleTokenParseError(logger, err)
 			return r, false, http.StatusUnauthorized, `{"error":"Token invalid.","message":"Token invalid.","code":16}`
 		}
-		if !ok || !token.Valid {
+		if !ok {
 			// The token or its claims are invalid.
 			return r, false, http.StatusUnauthorized, `{"error":"Token invalid.","message":"Token invalid.","code":16}`
 		}
@@ -746,6 +710,17 @@ func checkAuthCustom(r *http.Request, logger *zap.Logger, config Config, auth, m
 	}
 
 	return r, false, http.StatusUnauthorized, `{"error":"Console authentication required.","message":"Console authentication required.","code":16}`
+}
+
+// logConsoleTokenParseError logs invalid console tokens presented by clients at debug level only. A token that passes
+// verification but has an ACL that cannot be decoded was issued incorrectly, so it is logged as an error.
+func logConsoleTokenParseError(logger *zap.Logger, err error) {
+	var corruptInputErr base64.CorruptInputError
+	if errors.As(err, &corruptInputErr) && !errors.Is(err, jwt.ErrTokenMalformed) {
+		logger.Error("Failed to parse console jwt token.", zap.Error(err))
+		return
+	}
+	logger.Debug("Invalid console jwt token.", zap.Error(err))
 }
 
 // adminBasicAuth allows only requests with the console admin's Basic authentication credentials, subject to the same

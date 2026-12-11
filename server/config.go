@@ -143,6 +143,10 @@ func ParseArgs(logger *zap.Logger, args []string) Config {
 	return mainConfig
 }
 
+// maxResponseCompressionMinBytes caps the response compression minimum size settings. Responses are buffered up to
+// that size before deciding whether to compress them, and the buffers are pooled, so the cap bounds that memory.
+const maxResponseCompressionMinBytes = 1_048_576
+
 func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	// Fail fast on invalid values.
 	ValidateConfigDatabase(logger, c)
@@ -203,6 +207,9 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	if c.GetConsole().ResponseCompressionMinBytes < 0 {
 		logger.Fatal("Response compression minimum bytes must be >= 0", zap.Int("console.response_compression_min_bytes", c.GetConsole().ResponseCompressionMinBytes))
 	}
+	if c.GetConsole().ResponseCompressionMinBytes > maxResponseCompressionMinBytes {
+		logger.Fatal(fmt.Sprintf("Response compression minimum bytes must be <= %d", maxResponseCompressionMinBytes), zap.Int("console.response_compression_min_bytes", c.GetConsole().ResponseCompressionMinBytes))
+	}
 	if c.GetSocket().CloseAckWaitMs < 1 {
 		logger.Fatal("Socket close ack timeout milliseconds must be >= 1", zap.Int("socket.close_ack_wait_ms", c.GetSocket().CloseAckWaitMs))
 	}
@@ -241,6 +248,9 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	}
 	if c.GetSocket().ResponseCompressionMinBytes < 0 {
 		logger.Fatal("Response compression minimum bytes must be >= 0", zap.Int("socket.response_compression_min_bytes", c.GetSocket().ResponseCompressionMinBytes))
+	}
+	if c.GetSocket().ResponseCompressionMinBytes > maxResponseCompressionMinBytes {
+		logger.Fatal(fmt.Sprintf("Response compression minimum bytes must be <= %d", maxResponseCompressionMinBytes), zap.Int("socket.response_compression_min_bytes", c.GetSocket().ResponseCompressionMinBytes))
 	}
 	if c.GetRuntime().GetLuaMinCount() < 0 {
 		logger.Fatal("Minimum Lua runtime instance count must be >= 0", zap.Int("runtime.lua_min_count", c.GetRuntime().GetLuaMinCount()))
@@ -856,7 +866,7 @@ type SocketConfig struct {
 	SSLPrivateKey               string            `yaml:"ssl_private_key" json:"ssl_private_key" usage:"Path to private key file if you want the server to use SSL directly. Must also supply ssl_certificate. NOT recommended for production use."`
 	ResponseHeaders             []string          `yaml:"response_headers" json:"response_headers" usage:"Additional headers to send to clients with every response. Values here are only used if the response would not otherwise contain a value for the specified headers."`
 	ProxyCount                  int               `yaml:"proxy_count" json:"proxy_count" usage:"Number of proxies (such as load balancers) in front of the server that add X-Forwarded-For entries. Proxies connecting to the server over loopback are not counted. Default 1."`
-	ResponseCompressionMinBytes int               `yaml:"response_compression_min_bytes" json:"response_compression_min_bytes" usage:"Minimum response size to compress, if the requester supports compression. Responses under this size are not compressed. Default 512 bytes."`
+	ResponseCompressionMinBytes int               `yaml:"response_compression_min_bytes" json:"response_compression_min_bytes" usage:"Minimum response size to compress, if the requester supports compression. Responses under this size are not compressed. Default 512 bytes, maximum 1048576 bytes."`
 	Headers                     map[string]string `yaml:"-" json:"-"` // Created by parsing ResponseHeaders above, not set from input args directly.
 	CertPEMBlock                []byte            `yaml:"-" json:"-"` // Created by fully reading the file contents of SSLCertificate, not set from input args directly.
 	KeyPEMBlock                 []byte            `yaml:"-" json:"-"` // Created by fully reading the file contents of SSLPrivateKey, not set from input args directly.
@@ -1275,7 +1285,7 @@ type ConsoleConfig struct {
 	Password                    string     `yaml:"password" json:"password" usage:"Password for the embedded console. Default password is 'password'."`
 	TokenExpirySec              int64      `yaml:"token_expiry_sec" json:"token_expiry_sec" usage:"Token expiry in seconds. Default 86400."`
 	SigningKey                  string     `yaml:"signing_key" json:"signing_key" usage:"Key used to sign console session tokens."`
-	ResponseCompressionMinBytes int        `yaml:"response_compression_min_bytes" json:"response_compression_min_bytes" usage:"Minimum response size to compress, if the requester supports compression. Responses under this size are not compressed. Default 512 bytes."`
+	ResponseCompressionMinBytes int        `yaml:"response_compression_min_bytes" json:"response_compression_min_bytes" usage:"Minimum response size to compress, if the requester supports compression. Responses under this size are not compressed. Default 512 bytes, maximum 1048576 bytes."`
 	MFA                         *MFAConfig `yaml:"mfa" json:"mfa" usage:"MFA settings."`
 	DisableDisplayNameSearch    bool       `yaml:"disable_display_name_search" json:"disable_display_name_search" usage:"When enabled, console account searches no longer match by display name. Disables the display name lookup entirely. Default false."`
 }

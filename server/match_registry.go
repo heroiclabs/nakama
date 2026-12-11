@@ -212,11 +212,7 @@ func (r *LocalMatchRegistry) processLabelUpdates(batch *index.Batch) {
 			batch.Delete(bluge.Identifier(id))
 			continue
 		}
-		doc, err := MapMatchIndexEntry(id, op)
-		if err != nil {
-			r.logger.Error("error mapping match index entry to doc: %v", zap.Error(err))
-			continue
-		}
+		doc := MapMatchIndexEntry(id, op)
 		batch.Update(bluge.Identifier(id), doc)
 	}
 
@@ -888,7 +884,7 @@ func (r *LocalMatchRegistry) GetState(ctx context.Context, id uuid.UUID, node st
 	}
 }
 
-func MapMatchIndexEntry(id string, in *MatchIndexEntry) (*bluge.Document, error) {
+func MapMatchIndexEntry(id string, in *MatchIndexEntry) *bluge.Document {
 	rv := bluge.NewDocument(id)
 
 	rv.AddField(bluge.NewKeywordField("node", in.Node).StoreValue())
@@ -901,5 +897,5 @@ func MapMatchIndexEntry(id string, in *MatchIndexEntry) (*bluge.Document, error)
 		BlugeWalkDocument(in.Label, []string{"label"}, map[string]bool{}, rv)
 	}
 
-	return rv, nil
+	return rv
 }

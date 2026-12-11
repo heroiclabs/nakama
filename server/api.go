@@ -93,11 +93,6 @@ type ApiServer struct {
 }
 
 func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, config Config, version string, socialClient *social.Client, storageIndex StorageIndex, leaderboardCache LeaderboardCache, leaderboardRankCache LeaderboardRankCache, sessionRegistry SessionRegistry, sessionCache SessionCache, statusRegistry StatusRegistry, matchRegistry MatchRegistry, partyRegistry PartyRegistry, matchmaker Matchmaker, tracker Tracker, router MessageRouter, streamManager StreamManager, metrics Metrics, pipeline *Pipeline, runtime *Runtime) *ApiServer {
-	gzipWrapper, err := gzhttp.NewWrapper(gzhttp.MinSize(config.GetSocket().ResponseCompressionMinBytes), gzhttp.AllowCompressedRequests(true))
-	if err != nil {
-		logger.Fatal("Failed to create gzip handler", zap.Error(err))
-	}
-
 	var gatewayContextTimeoutMs string
 	if config.GetSocket().IdleTimeoutMs > 500 {
 		// Ensure the GRPC Gateway timeout is just under the idle timeout (if possible) to ensure it has priority.
@@ -109,7 +104,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	}
 
 	apiInterceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		ctx = context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
+		ctx = contextWithTraceId(ctx)
 		ctx, err := securityInterceptorFunc(logger, config, sessionCache, ctx, req, info)
 		if err != nil {
 			return nil, err
@@ -172,7 +167,6 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	}()
 
 	// Register and start GRPC Gateway server.
-	// Should start after GRPC server itself because RegisterNakamaHandlerFromEndpoint below tries to dial GRPC.
 	ctx := context.Background()
 	grpcGateway := grpcgw.NewServeMux(
 		grpcgw.WithErrorHandler(handleHTTPError),
@@ -203,7 +197,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		}),
 	)
 
-	localConn := newLocalGatewayClientConn(apigrpc.Nakama_ServiceDesc, s, apiInterceptor, metrics.Api, int(config.GetSocket().MaxRequestSizeBytes))
+	localConn := newLocalGatewayClientConn(logger, apigrpc.Nakama_ServiceDesc, s, apiInterceptor, metrics.Api, int(config.GetSocket().MaxRequestSizeBytes))
 	if err := apigrpc.RegisterNakamaHandlerClient(ctx, grpcGateway, apigrpc.NewNakamaClient(localConn)); err != nil {
 		startupLogger.Fatal("API server gateway registration failed", zap.Error(err))
 	}
@@ -236,26 +230,11 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	}
 	grpcGatewayMux.NewRoute().Handler(grpcGateway)
 
-	// Enable stats recording on all request paths except:
-	// "/" is not tracked at all.
-	// "/ws" implements its own separate tracking.
-
 	// Default to passing request to GRPC Gateway.
-	// Enable max size check on requests coming arriving the gateway.
-	// Enable compression on responses sent by the gateway.
-	// Enable decompression on requests received by the gateway.
-	maxMessageSizeBytes := config.GetSocket().MaxRequestSizeBytes
-	handlerWithMaxBodyPostDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check max body size after decompressing incoming request body.
-		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
-		grpcGatewayMux.ServeHTTP(w, r)
-	})
-	handlerWithCompressDecompressRequest := gzipWrapper(handlerWithMaxBodyPostDecompression)
-	handlerWithMaxBodyPreDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Check max body size before decompressing incoming request body.
-		r.Body = http.MaxBytesReader(w, r.Body, maxMessageSizeBytes)
-		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
-	})
+	handlerWithCompression, err := newGatewayCompressionHandler(config.GetSocket().ResponseCompressionMinBytes, config.GetSocket().MaxRequestSizeBytes, grpcGatewayMux)
+	if err != nil {
+		startupLogger.Fatal("Failed to create compression handler", zap.Error(err))
+	}
 	grpcGatewayRouter.NewRoute().HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Ensure some request headers have required values.
 		// Override any value set by the client if needed.
@@ -265,7 +244,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		w.Header().Add("Cache-Control", "no-store, no-cache, must-revalidate")
 
 		// Allow GRPC Gateway to handle the request.
-		handlerWithMaxBodyPreDecompression.ServeHTTP(w, r)
+		handlerWithCompression.ServeHTTP(w, r)
 	})
 
 	// Enable CORS on all requests.
@@ -325,12 +304,43 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 }
 
 func (s *ApiServer) Stop() {
-	// 1. Stop GRPC Gateway server first as it sits above GRPC server. This also closes the underlying listener.
+	// 1. Stop GRPC Gateway server. This also closes the underlying listener.
 	if err := s.grpcGatewayServer.Shutdown(context.Background()); err != nil {
 		s.logger.Error("API server gateway listener shutdown failed", zap.Error(err))
 	}
 	// 2. Stop GRPC server. This also closes the underlying listener.
 	s.grpcServer.GracefulStop()
+}
+
+// newGatewayCompressionHandler compresses responses sent by the gateway and decompresses requests received by it,
+// checking the request body size limit both before and after decompression.
+func newGatewayCompressionHandler(minSizeBytes int, maxBodySizeBytes int64, next http.Handler) (http.Handler, error) {
+	compressionWrapper, err := gzhttp.NewWrapper(gzhttp.MinSize(minSizeBytes), gzhttp.AllowCompressedRequests(true))
+	if err != nil {
+		return nil, err
+	}
+
+	handlerWithMaxBodyPostDecompression := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Decompressors are only returned to their pool when the decompressed request body is closed.
+		defer r.Body.Close()
+		// Check max body size after decompressing incoming request body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodySizeBytes)
+		next.ServeHTTP(w, r)
+	})
+	handlerWithCompressDecompressRequest := compressionWrapper(handlerWithMaxBodyPostDecompression)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Check max body size before decompressing incoming request body.
+		r.Body = http.MaxBytesReader(w, r.Body, maxBodySizeBytes)
+		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
+	}), nil
+}
+
+// contextWithTraceId keeps any trace ID already on the context, such as the one set for a gateway HTTP request.
+func contextWithTraceId(ctx context.Context) context.Context {
+	if traceId, ok := ctx.Value(ctxTraceId{}).(string); ok && traceId != "" {
+		return ctx
+	}
+	return context.WithValue(ctx, ctxTraceId{}, uuid.Must(uuid.NewV4()).String())
 }
 
 func (s *ApiServer) Healthcheck(ctx context.Context, in *emptypb.Empty) (*emptypb.Empty, error) {

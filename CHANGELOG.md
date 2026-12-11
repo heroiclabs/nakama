@@ -6,8 +6,8 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 [Unreleased]
 ### Added
 - Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.
-- New `socket.response_compression_min_bytes` config option for client API minimum response size before compression is attempted.
-- New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted.
+- New `socket.response_compression_min_bytes` config option for client API minimum response size before compression is attempted. Maximum 1048576 bytes.
+- New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted. Maximum 1048576 bytes.
 - Add support for `zstd` compression method for responses from both the client and console APIs.
 
 ### Changed
@@ -26,14 +26,14 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Drop support for unused legacy `deflate` compression method.
 - Request bodies carrying a `gzip` compression header no longer fall back to a plain read if decompression fails.
 - Compressed request bodies are now limited to the configured maximum request size after decompression, not only before.
-- Storage operations now return acknowledgements in the same order as the operations performed.
+- Real-time message hooks and RPC functions now receive a context carrying the `socket.processing_timeout_ms` deadline, which is cancelled once the message finishes processing.
 - Re-enable console login lockout by client IP, based on the IP determined by `socket.proxy_count`. IPv6 clients are grouped by /64 network.
 - Console account lockouts no longer apply to addresses the account has previously logged in from successfully.
 - Repeated console account lockouts now double in length, from 1 minute up to 1 hour. They return to 1 minute after a successful login through the console login page, or after a day without lockouts.
-- A successful console login now clears earlier failed attempts from its IP address.
 - Console lockouts from Basic authentication are now logged as structured `Console account locked.` and `Console IP locked.` messages, replacing `Console admin account locked until ...` and `Console admin IP locked until ...`.
 - Console lockouts are now logged once when they start, and failed attempts during a lockout no longer extend it. A failed attempt that starts both an account and an IP lockout now logs both.
 - The console admin password is now compared in constant time.
+- The console no longer sends new console user details to Heroic Labs when users are added, and the newsletter subscription option is ignored.
 - Build with Go 1.27.5.
 
 ### Fixed
@@ -68,12 +68,19 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Fix potential duplicate presence leaves passed to authoritative match handlers.
 - Ensure invalid match label updates are dropped as early as possible to avoid more processing.
 - Fix friends of friends pagination order and consistency.
+- Fix storage index entries recording another object's version and timestamps when several objects are written in one call.
 - JavaScript/TypeScript runtime log lines no longer sometimes include the request trace ID more than once.
 - Fix banning multiple users from a group in one call only banning the first user, while removing the others from the group.
 - Custom console HTTP handlers now accept console session tokens, not only Basic authentication.
 - Console logins now count failed MFA codes towards account lockout.
 - Console `/debug/pprof` routes, and routes registered with `registerConsoleRouter`, are now subject to console login lockouts.
 - Console Basic authentication attempts with an unknown username now count towards the IP lockout.
+- A panic while processing a real-time message now closes that session and cleans it up straight away, rather than leaving it connected until it times out.
+- Match join requests using a session token in place of a match token now receive an invalid match token error, rather than causing a panic. Match tokens must now also carry an expiry.
+- JavaScript runtimes are no longer reused after a function call is interrupted or panics, and a Go panic during a JavaScript function call now returns an internal error. Calls whose context is already cancelled or expired are not started.
+- JavaScript/TypeScript authoritative match handlers are now interrupted when their match stops, rather than running to completion.
+- Fix storage index entries recording read and write permissions of 0 for objects written without explicit permissions, which hid them from their owners in index listings.
+- Fix writing the same storage object more than once in one call not always keeping the last write, and the storage index keeping an entry for each write.
 
 ## [3.42.0] - 2026-11-03
 ### Added

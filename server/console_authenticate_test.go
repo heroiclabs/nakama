@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"net"
 	"testing"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/crypto/bcrypt"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 )
 
@@ -126,6 +128,27 @@ VALUES ($1, $2, $3, $4, $5, true, $6, $7)`,
 		// Had the earlier failures still counted, this would lock the account.
 		require.Equal(t, codes.Unauthenticated, status.Code(authenticate(server, username, invalid)))
 		assert.NoError(t, authenticate(server, username, valid))
+	})
+
+	t.Run("a successful login keeps the address's failures", func(t *testing.T) {
+		server, username, mfaSecret := newServer(t)
+		valid, invalid := mfaCodes(mfaSecret)
+		const ip = "203.0.113.9"
+		ipCtx := peer.NewContext(ctx, &peer.Peer{Addr: &net.TCPAddr{IP: net.ParseIP(ip), Port: 7350}})
+		authenticateFromIp := func(mfa string) error {
+			_, err := server.Authenticate(ipCtx, &console.AuthenticateRequest{Username: username, Password: password, Mfa: mfa})
+			return err
+		}
+
+		// Failed guesses at other accounts from the same address, one short of the IP limit.
+		for i := range maxAttemptsIp - 1 {
+			server.loginAttemptCache.Add(fmt.Sprintf("other-%d", i), ip)
+		}
+		require.NoError(t, authenticateFromIp(valid))
+
+		require.Equal(t, codes.Unauthenticated, status.Code(authenticateFromIp(invalid)))
+		err := authenticateFromIp(valid)
+		assert.Equal(t, codes.ResourceExhausted, status.Code(err), "address locked by failures before the login: %v", err)
 	})
 }
 

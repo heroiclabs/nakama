@@ -19,6 +19,7 @@ import (
 	"time"
 
 	grpcgw "github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
+	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -28,7 +29,10 @@ import (
 
 type localGatewayMetricsFunc func(name string, elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code)
 
+var _ grpc.ClientConnInterface = (*localGatewayClientConn)(nil)
+
 type localGatewayClientConn struct {
+	logger                *zap.Logger
 	server                any
 	interceptor           grpc.UnaryServerInterceptor
 	methods               map[string]grpc.MethodDesc
@@ -36,13 +40,14 @@ type localGatewayClientConn struct {
 	maxRequestMessageSize int
 }
 
-func newLocalGatewayClientConn(serviceDesc grpc.ServiceDesc, server any, interceptor grpc.UnaryServerInterceptor, metricsFn localGatewayMetricsFunc, maxRequestMessageSize int) *localGatewayClientConn {
+func newLocalGatewayClientConn(logger *zap.Logger, serviceDesc grpc.ServiceDesc, server any, interceptor grpc.UnaryServerInterceptor, metricsFn localGatewayMetricsFunc, maxRequestMessageSize int) *localGatewayClientConn {
 	methods := make(map[string]grpc.MethodDesc, len(serviceDesc.Methods))
 	for _, method := range serviceDesc.Methods {
 		methods["/"+serviceDesc.ServiceName+"/"+method.MethodName] = method
 	}
 
 	return &localGatewayClientConn{
+		logger:                logger,
 		server:                server,
 		interceptor:           interceptor,
 		methods:               methods,
@@ -52,12 +57,12 @@ func newLocalGatewayClientConn(serviceDesc grpc.ServiceDesc, server any, interce
 }
 
 func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args any, reply any, opts ...grpc.CallOption) (err error) {
-	start := time.Now()
 	req := args.(proto.Message)
 	recvBytes := int64(proto.Size(req))
 	var sentBytes int64
 
 	if c.metricsFn != nil {
+		start := time.Now()
 		defer func() {
 			var code codes.Code
 			if s := status.Convert(err); s != nil {
@@ -66,6 +71,14 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 			c.metricsFn(method, time.Since(start), recvBytes, sentBytes, code)
 		}()
 	}
+	// Deferred after the metrics callback so it runs first, and a panic is recorded as an internal error.
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("Panic in gateway request handler", zap.String("method", method), zap.Any("panic", r), zap.Stack("stack"))
+			err = status.Error(codes.Internal, "Internal Server Error")
+		}
+	}()
+
 	if recvBytes > int64(c.maxRequestMessageSize) {
 		err = status.Errorf(codes.ResourceExhausted, "grpc: received message larger than max (%d vs. %d)", recvBytes, c.maxRequestMessageSize)
 		return err
@@ -83,10 +96,9 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 	ctx = incomingContextFromOutgoing(ctx)
 	ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
 
+	// Generated handlers decode into a newly allocated message, so merging is a copy.
 	resp, err := methodDesc.Handler(c.server, ctx, func(v any) error {
-		msg := v.(proto.Message)
-		proto.Reset(msg)
-		proto.Merge(msg, req)
+		proto.Merge(v.(proto.Message), req)
 		return nil
 	}, c.interceptor)
 
@@ -96,7 +108,10 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 	// it knows if gRPC side want to set headers in the response.
 	populateGatewayCallOptions(opts, &stream)
 	if err != nil {
-		if _, ok := status.FromError(err); !ok {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			// Report the deadline or cancellation itself, as a gRPC server would, not the error it caused.
+			err = status.FromContextError(ctxErr).Err()
+		} else if _, ok := status.FromError(err); !ok {
 			err = status.FromContextError(err).Err()
 		}
 		return err
@@ -112,10 +127,8 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 		sentBytes = int64(proto.Size(respMsg))
 	}
 
-	replyMsg := reply.(proto.Message)
-
-	proto.Reset(replyMsg)
-	proto.Merge(replyMsg, respMsg)
+	// Generated clients pass a newly allocated reply, so merging is a copy.
+	proto.Merge(reply.(proto.Message), respMsg)
 
 	return nil
 }
@@ -127,7 +140,7 @@ func (c *localGatewayClientConn) NewStream(context.Context, *grpc.StreamDesc, st
 func incomingContextFromOutgoing(ctx context.Context) context.Context {
 	md, ok := metadata.FromOutgoingContext(ctx)
 	if !ok {
-		return ctx
+		md = metadata.MD{}
 	}
 
 	// Present the gateway's request metadata as incoming, as a gRPC server would, and clear it as outgoing so handlers,

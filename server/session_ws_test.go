@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -43,15 +44,24 @@ import (
 
 type sessionWSTestMatchmaker struct {
 	Matchmaker
+	removeSessionAllCalls atomic.Int32
+	// Called when a closing session removes its matchmaker tickets, if set.
+	onRemoveSessionAll atomic.Pointer[func()]
 }
 
 func (m *sessionWSTestMatchmaker) RemoveSessionAll(string) error {
+	m.removeSessionAllCalls.Add(1)
+	if fn := m.onRemoveSessionAll.Load(); fn != nil {
+		(*fn)()
+	}
 	return nil
 }
 
 type sessionWSTestServer struct {
 	url             string
+	config          Config
 	sessionRegistry SessionRegistry
+	matchmaker      *sessionWSTestMatchmaker
 	ended           chan string
 }
 
@@ -85,9 +95,10 @@ func newSessionWSTestServerWithRpcs(t *testing.T, configure func(*SocketConfig),
 	statusRegistry := NewLocalStatusRegistry(logger, config, sessionRegistry, protojsonMarshaler)
 	t.Cleanup(statusRegistry.Stop)
 	tracker := &testTracker{}
+	matchmaker := &sessionWSTestMatchmaker{}
 	pipeline := NewPipeline(logger, config, nil, protojsonMarshaler, protojsonUnmarshaler, sessionRegistry, statusRegistry, nil, nil, nil, tracker, &testMessageRouter{}, rt, metrics)
 
-	acceptor := NewSocketWsAcceptor(logger, config, sessionRegistry, sessionCache, statusRegistry, &sessionWSTestMatchmaker{}, tracker, metrics, rt, protojsonMarshaler, protojsonUnmarshaler, pipeline)
+	acceptor := NewSocketWsAcceptor(logger, config, sessionRegistry, sessionCache, statusRegistry, matchmaker, tracker, metrics, rt, protojsonMarshaler, protojsonUnmarshaler, pipeline)
 	srv := httptest.NewServer(http.HandlerFunc(acceptor))
 	t.Cleanup(srv.Close)
 
@@ -98,7 +109,9 @@ func newSessionWSTestServerWithRpcs(t *testing.T, configure func(*SocketConfig),
 
 	return &sessionWSTestServer{
 		url:             "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?token=" + url.QueryEscape(token),
+		config:          config,
 		sessionRegistry: sessionRegistry,
+		matchmaker:      matchmaker,
 		ended:           ended,
 	}
 }
@@ -376,6 +389,129 @@ func TestSessionWSCloseAckTimeout(t *testing.T) {
 	assert.Less(t, elapsed, 2*time.Second, "close must be bounded by the configured close ack wait")
 
 	assert.Equal(t, "server close", server.waitEnded(t))
+}
+
+func TestSessionWSCloseAckWaitCapped(t *testing.T) {
+	testCases := []struct {
+		name         string
+		closeAckWait int
+		expected     time.Duration
+	}{
+		{name: "below cap", closeAckWait: 200, expected: 200 * time.Millisecond},
+		{name: "at cap", closeAckWait: 5_000, expected: 5 * time.Second},
+		{name: "above cap", closeAckWait: 60_000, expected: 5 * time.Second},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newSessionWSTestServer(t, func(c *SocketConfig) {
+				c.CloseAckWaitMs = tc.closeAckWait
+			})
+			server.dial(t, "", nil)
+			session, ok := server.session(t).(*sessionWS)
+			require.True(t, ok)
+			assert.Equal(t, tc.expected, session.closeAckWaitDuration)
+		})
+	}
+}
+
+func TestSessionWSReadErrorReason(t *testing.T) {
+	closedErr := fmt.Errorf("failed to get reader: %w", net.ErrClosed)
+
+	testCases := []struct {
+		name    string
+		err     error
+		abort   error
+		stopped bool
+		reason  string
+	}{
+		// Closed by the WebSocket library itself, such as after a ping it could not write, which nothing else reports.
+		{name: "connection closed by the library", err: closedErr, reason: closedErr.Error()},
+		{name: "client closed normally", err: websocket.CloseError{Code: websocket.StatusGoingAway}, reason: ""},
+		{name: "server closing", err: io.ErrUnexpectedEOF, stopped: true, reason: ""},
+		{name: "aborted", err: closedErr, abort: errSessionWSPongTimeout, reason: errSessionWSPongTimeout.Error()},
+		{name: "other error", err: io.ErrUnexpectedEOF, reason: io.ErrUnexpectedEOF.Error()},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &sessionWS{logger: logger}
+			if tc.abort != nil {
+				s.abortErr.Store(&tc.abort)
+			}
+			s.stopped.Store(tc.stopped)
+			assert.Equal(t, tc.reason, s.readErrorReason(tc.err))
+		})
+	}
+}
+
+func TestSessionWSStopsProcessingOnceServerCloses(t *testing.T) {
+	processed := make(chan struct{}, 1)
+	server := newSessionWSTestServerWithRpcs(t, nil, map[string]RuntimeRpcFunction{
+		"record": func(context.Context, map[string][]string, map[string][]string, string, string, string, map[string]string, int64, string, string, string, string, string) (string, error, codes.Code) {
+			select {
+			case processed <- struct{}{}:
+			default:
+			}
+			return "", nil, codes.OK
+		},
+	})
+	conn := server.dial(t, "", nil)
+	session := server.session(t)
+
+	// Hold the server close part way through, once the session has stopped but before anything is sent to the client.
+	closing := make(chan struct{})
+	release := make(chan struct{})
+	releaseClose := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseClose)
+	hold := func() {
+		close(closing)
+		<-release
+	}
+	server.matchmaker.onRemoveSessionAll.Store(&hold)
+	go session.Close("server close", runtime.PresenceReasonDisconnect)
+	select {
+	case <-closing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("session did not start closing")
+	}
+
+	sendRpc(t, conn, "1", "record")
+	select {
+	case <-processed:
+		t.Fatal("a message received after the server started closing the session must not be processed")
+	case <-time.After(500 * time.Millisecond):
+	}
+	releaseClose()
+
+	_, _, err := conn.Read(t.Context())
+	var closeErr websocket.CloseError
+	require.ErrorAs(t, err, &closeErr)
+	assert.Equal(t, "server close", closeErr.Reason)
+	assert.Equal(t, "server close", server.waitEnded(t))
+}
+
+func TestSessionWSRecoversFromPanicWhileProcessing(t *testing.T) {
+	server := newSessionWSTestServerWithRpcs(t, nil, map[string]RuntimeRpcFunction{
+		"panic": func(context.Context, map[string][]string, map[string][]string, string, string, string, map[string]string, int64, string, string, string, string, string) (string, error, codes.Code) {
+			panic("rpc panic")
+		},
+	})
+	conn := server.dial(t, "", nil)
+	session := server.session(t)
+
+	sendRpc(t, conn, "1", "panic")
+
+	// The session closes through the normal close path, including the close handshake.
+	_, _, err := conn.Read(t.Context())
+	var closeErr websocket.CloseError
+	require.ErrorAs(t, err, &closeErr)
+	assert.Equal(t, websocket.StatusNormalClosure, closeErr.Code)
+	assert.Equal(t, "error processing message", closeErr.Reason)
+
+	assert.Equal(t, "error processing message", server.waitEnded(t))
+	assert.Nil(t, server.sessionRegistry.Get(session.ID()), "the session must be removed from the session registry")
+	assert.EqualValues(t, 1, server.matchmaker.removeSessionAllCalls.Load(), "the session matchmaker tickets must be removed")
 }
 
 func TestSessionWSConcurrentSendAndClose(t *testing.T) {

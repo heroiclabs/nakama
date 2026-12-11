@@ -65,6 +65,7 @@ type RuntimeJavaScriptMatchCore struct {
 	nakamaModule  goja.Value
 	loggerModule  goja.Value
 
+	goCtx       context.Context
 	ctxCancelFn context.CancelFunc
 }
 
@@ -94,10 +95,6 @@ func NewRuntimeJavascriptMatchCore(logger *zap.Logger, module string, db *sql.DB
 	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MODE, RuntimeExecutionModeMatch)
 	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MATCH_ID, fmt.Sprintf("%v.%v", id.String(), node))
 	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MATCH_NODE, node)
-
-	// TODO: goja runtime does not currently support passing a context to the vm
-	// goCtx, ctxCancelFn := context.WithCancel(context.Background())
-	// vm.SetContext(goCtx)
 
 	initFn, ok := goja.AssertFunction(runtime.Get(matchHandlers.initFn))
 	if !ok {
@@ -168,6 +165,7 @@ func NewRuntimeJavascriptMatchCore(logger *zap.Logger, module string, db *sql.DB
 
 		loggerModule: jsLoggerInst,
 		nakamaModule: nk,
+		goCtx:        goCtx,
 		ctxCancelFn:  ctxCancelFn,
 	}
 
@@ -194,10 +192,22 @@ func NewRuntimeJavascriptMatchCore(logger *zap.Logger, module string, db *sql.DB
 	return core, nil
 }
 
+// invoke calls a match handler, interrupting it if the match is stopped while it runs, or at once if the match has
+// already stopped.
+func (rm *RuntimeJavaScriptMatchCore) invoke(fn goja.Callable, args ...goja.Value) (goja.Value, error) {
+	retVal, err := callInterruptible(rm.vm, rm.goCtx, fn, args...)
+	if _, ok := errors.AsType[*goja.InterruptedError](err); ok {
+		// The interrupt may have left the state of the script inconsistent, which is fine only because the match ends
+		// on any handler error and its runtime is never used again.
+		return nil, errMatchStopped
+	}
+	return retVal, err
+}
+
 func (rm *RuntimeJavaScriptMatchCore) MatchInit(presenceList *MatchPresenceList, deferMessageFn RuntimeMatchDeferMessageFunction, params map[string]any) (any, int, error) {
 	args := []goja.Value{rm.ctx, rm.loggerModule, rm.nakamaModule, rm.vm.ToValue(params)}
 
-	retVal, err := rm.initFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.initFn, args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -283,7 +293,7 @@ func (rm *RuntimeJavaScriptMatchCore) MatchJoinAttempt(tick int64, state any, us
 		_ = stateObject.Set(k, v)
 	}
 	args := []goja.Value{ctxObj, rm.loggerModule, rm.nakamaModule, rm.dispatcher, rm.vm.ToValue(tick), rm.vm.ToValue(stateObject), presenceObj, rm.vm.ToValue(metadata)}
-	retVal, err := rm.joinAttemptFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.joinAttemptFn, args...)
 	if err != nil {
 		return nil, false, "", err
 	}
@@ -347,7 +357,7 @@ func (rm *RuntimeJavaScriptMatchCore) MatchJoin(tick int64, state any, joins []*
 		_ = stateObject.Set(k, v)
 	}
 	args := []goja.Value{rm.ctx, rm.loggerModule, rm.nakamaModule, rm.dispatcher, rm.vm.ToValue(tick), rm.vm.ToValue(stateObject), rm.vm.ToValue(presences)}
-	retVal, err := rm.joinFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.joinFn, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +402,7 @@ func (rm *RuntimeJavaScriptMatchCore) MatchLeave(tick int64, state any, leaves [
 		_ = o.Set(k, v)
 	}
 	args := []goja.Value{rm.ctx, rm.loggerModule, rm.nakamaModule, rm.dispatcher, rm.vm.ToValue(tick), rm.vm.ToValue(o), rm.vm.ToValue(presences)}
-	retVal, err := rm.leaveFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.leaveFn, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +459,7 @@ func (rm *RuntimeJavaScriptMatchCore) MatchLoop(tick int64, state any, inputCh <
 		_ = stateObject.Set(k, v)
 	}
 	args := []goja.Value{rm.ctx, rm.loggerModule, rm.nakamaModule, rm.dispatcher, rm.vm.ToValue(tick), rm.vm.ToValue(stateObject), rm.vm.ToValue(inputs)}
-	retVal, err := rm.loopFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.loopFn, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -481,7 +491,7 @@ func (rm *RuntimeJavaScriptMatchCore) MatchTerminate(tick int64, state any, grac
 		_ = stateObject.Set(k, v)
 	}
 	args := []goja.Value{rm.ctx, rm.loggerModule, rm.nakamaModule, rm.dispatcher, rm.vm.ToValue(tick), rm.vm.ToValue(stateObject), rm.vm.ToValue(graceSeconds)}
-	retVal, err := rm.terminateFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.terminateFn, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -513,7 +523,7 @@ func (rm *RuntimeJavaScriptMatchCore) MatchSignal(tick int64, state any, data st
 		_ = stateObject.Set(k, v)
 	}
 	args := []goja.Value{rm.ctx, rm.loggerModule, rm.nakamaModule, rm.dispatcher, rm.vm.ToValue(tick), rm.vm.ToValue(stateObject), rm.vm.ToValue(data)}
-	retVal, err := rm.signalFn(goja.Null(), args...)
+	retVal, err := rm.invoke(rm.signalFn, args...)
 	if err != nil {
 		return nil, "", err
 	}

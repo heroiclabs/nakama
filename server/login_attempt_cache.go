@@ -52,12 +52,12 @@ type LoginAttemptCache interface {
 	// Add a failed attempt and return when the account and the address became locked until, each zero unless this
 	// attempt started that lock. A lock already in place is neither reported again nor extended.
 	Add(account, ip string) (accountLockedUntil, ipLockedUntil time.Time)
-	// Reset account attempts and the address's attempts on successful login, and remember the address as one the
-	// account logs in from. A lock already in place on the address is kept.
+	// Reset the account's attempts, lockout and lockout history on successful login, and remember the address as one
+	// the account logs in from. The address's attempts and any lock on it are kept.
 	Reset(account, ip string)
-	// RecordSuccessfulIp remembers the address as one the account logs in from, without clearing the account's or the
-	// address's failed attempts. Use it for frequent automated logins, such as Basic authentication and pprof, so they
-	// cannot keep lifting a lockout caused by someone else.
+	// RecordSuccessfulIp remembers the address as one the account logs in from, without clearing the account's
+	// failed attempts. Use it for frequent automated logins, such as Basic authentication and pprof, so they cannot
+	// keep lifting an account lockout caused by someone else. Like Reset, it keeps the address's attempts.
 	RecordSuccessfulIp(account, ip string)
 }
 
@@ -170,18 +170,16 @@ func (c *LocalLoginAttemptCache) Allow(account, ip string) bool {
 	return true
 }
 
+// Reset deliberately leaves the address's failed attempts in place. Otherwise anyone with a valid account of their
+// own could log in to it between guesses at other accounts, and keep resetting the IP limit.
 func (c *LocalLoginAttemptCache) Reset(account, ip string) {
 	key := ipKey(ip)
 
-	// Most successful logins repeat the most recently used address with no recent failures, which needs no changes.
+	// Most successful logins repeat the most recently used address with no recent account failures, which needs no
+	// changes.
 	c.RLock()
 	_, hasFailures := c.accountCache[account]
-	unchanged := ip == ""
-	if !unchanged {
-		_, hasIpFailures := c.ipCache[key]
-		hasFailures = hasFailures || hasIpFailures
-		unchanged = c.isMostRecentIp(account, key)
-	}
+	unchanged := ip == "" || c.isMostRecentIp(account, key)
 	c.RUnlock()
 	if !hasFailures && unchanged {
 		return
@@ -190,21 +188,14 @@ func (c *LocalLoginAttemptCache) Reset(account, ip string) {
 	c.Lock()
 	defer c.Unlock()
 	delete(c.accountCache, account)
-	if ip == "" {
-		return
+	if ip != "" {
+		c.rememberIp(account, key)
 	}
-	// Clear the address's failures, but leave a lock in place: Allow refuses locked addresses, so a lock can only
-	// have been set by other failures from the address while this login was in progress.
-	if status, found := c.ipCache[key]; found && !status.lockedUntil.After(c.now()) {
-		delete(c.ipCache, key)
-	}
-	c.rememberIp(account, key)
 }
 
-// RecordSuccessfulIp deliberately leaves the address's failed attempts in place, unlike Reset. It runs on every
-// successful Basic authentication and pprof request, and the account lockout does not apply to remembered addresses,
-// so the IP lockout is the only limit on someone sharing this address. Clearing it here would let a frequently
-// succeeding script reset that limit continuously, leaving the other user free to guess without limit.
+// RecordSuccessfulIp deliberately leaves the account's failed attempts in place, unlike Reset. It runs on every
+// successful Basic authentication and pprof request, so clearing them would let a frequently succeeding script keep
+// lifting an account lockout caused by someone guessing from elsewhere.
 func (c *LocalLoginAttemptCache) RecordSuccessfulIp(account, ip string) {
 	if ip == "" {
 		return

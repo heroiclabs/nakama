@@ -56,6 +56,9 @@ type RuntimeJS struct {
 	vm           *goja.Runtime
 	nakamaModule *RuntimeJavascriptNakamaModule
 	callbacks    *RuntimeJavascriptCallbacks
+	// Set when an invocation is interrupted or panics. Either may leave the state of the script inconsistent, as
+	// interrupts skip catch and finally blocks, so the runtime must not be reused.
+	discard bool
 }
 
 func (r *RuntimeJS) SetContext(ctx context.Context) {
@@ -176,6 +179,7 @@ type RuntimeProviderJS struct {
 	eventFn              RuntimeEventCustomFunction
 	matchCreateFn        RuntimeMatchCreateFunction
 	poolCh               chan *RuntimeJS
+	discardedCh          chan struct{}
 	maxCount             uint32
 	currentCount         *atomic.Uint32
 	newFn                func() *RuntimeJS
@@ -674,15 +678,34 @@ func (r *RuntimeJS) InvokeFunction(execMode RuntimeExecutionMode, id string, fn 
 	return retVal.Export(), nil, codes.OK
 }
 
-func (r *RuntimeJS) invokeFunction(execMode RuntimeExecutionMode, id string, fn goja.Callable, args ...goja.Value) (goja.Value, error, codes.Code) {
+func (r *RuntimeJS) invokeFunction(execMode RuntimeExecutionMode, id string, fn goja.Callable, args ...goja.Value) (retVal goja.Value, err error, code codes.Code) {
 	ctx := r.nakamaModule.ctx
-	stopInterrupt := r.interruptOnDone(ctx)
-	// First argument is null because the js fn is not executed in the context of an object.
-	retVal, err := fn(goja.Null(), args...)
-	stopInterrupt()
+	if ctx != nil && ctx.Err() != nil {
+		// The caller is already gone, so skip the invocation. Nothing runs, so the runtime stays reusable, unlike an
+		// interrupted one.
+		cause := context.Cause(ctx)
+		logger, _ := LoggerWithTraceId(ctx, r.logger)
+		logger.Debug("JavaScript runtime function not invoked, context already done", zap.String("mode", execMode.String()), zap.String("id", id), zap.Error(cause))
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, cause, codes.DeadlineExceeded
+		}
+		return nil, cause, codes.Canceled
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			// Callers return the runtime to the pool once the invocation returns, so a panic must not escape it.
+			r.discard = true
+			logger, _ := LoggerWithTraceId(ctx, r.logger)
+			logger.Error("JavaScript runtime function panicked", zap.String("mode", execMode.String()), zap.String("id", id), zap.Any("panic", p), zap.Stack("stack"))
+			retVal, err, code = nil, errors.New("Internal error"), codes.Internal
+		}
+	}()
+
+	retVal, err = callInterruptible(r.vm, ctx, fn, args...)
 	if err != nil {
 		logger, _ := LoggerWithTraceId(ctx, r.logger)
 		if intErr, ok := errors.AsType[*goja.InterruptedError](err); ok {
+			r.discard = true
 			// Interrupts only come from the context being done, and carry its cause.
 			cause := intErr.Unwrap()
 			if cause == nil {
@@ -730,17 +753,26 @@ func (r *RuntimeJS) invokeFunction(execMode RuntimeExecutionMode, id string, fn 
 	return retVal, nil, codes.OK
 }
 
-// interruptOnDone interrupts any JavaScript running on this runtime once ctx is done, since the JavaScript VM does not
-// observe contexts itself. Interrupts cannot be caught by JavaScript code. The returned function stops watching ctx, and
-// must be called once the invocation returns and before the runtime is used again, as it also clears any interrupt so
-// the next invocation is not affected by this one.
-func (r *RuntimeJS) interruptOnDone(ctx context.Context) func() {
+// callInterruptible calls fn, interrupting it once ctx is done. The interrupt is stopped and cleared before returning,
+// even if a Go panic propagates out of fn.
+func callInterruptible(vm *goja.Runtime, ctx context.Context, fn goja.Callable, args ...goja.Value) (goja.Value, error) {
+	stopInterrupt := interruptOnDone(vm, ctx)
+	defer stopInterrupt()
+	// First argument is null because the js fn is not executed in the context of an object.
+	return fn(goja.Null(), args...)
+}
+
+// interruptOnDone interrupts any JavaScript running on vm once ctx is done, since the JavaScript VM does not observe
+// contexts itself. Interrupts cannot be caught by JavaScript code. The returned function stops watching ctx, and must be
+// called once the invocation returns and before the VM is used again, as it also clears any interrupt so the next
+// invocation is not affected by this one.
+func interruptOnDone(vm *goja.Runtime, ctx context.Context) func() {
 	if ctx == nil || ctx.Done() == nil {
 		return func() {}
 	}
 	interrupted := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		r.vm.Interrupt(context.Cause(ctx))
+		vm.Interrupt(context.Cause(ctx))
 		close(interrupted)
 	})
 	return func() {
@@ -749,46 +781,68 @@ func (r *RuntimeJS) interruptOnDone(ctx context.Context) func() {
 			// cannot be left pending once cleared below.
 			<-interrupted
 		}
-		r.vm.ClearInterrupt()
+		vm.ClearInterrupt()
 	}
 }
 
 func (rp *RuntimeProviderJS) Get(ctx context.Context) (*RuntimeJS, error) {
-	select {
-	case <-ctx.Done():
-		// Context cancelled
-		return nil, ctx.Err()
-	case r := <-rp.poolCh:
-		// Ideally use an available idle runtime.
-		return r, nil
-	default:
-		// If there was no idle runtime, see if we can allocate a new one.
-		if rp.currentCount.Load() >= rp.maxCount {
-			// No further runtime allocation allowed.
-			break
+	for {
+		select {
+		case <-ctx.Done():
+			// Context cancelled
+			return nil, ctx.Err()
+		case r := <-rp.poolCh:
+			// Ideally use an available idle runtime.
+			return r, nil
+		default:
+			// If there was no idle runtime, see if we can allocate a new one.
+			if r := rp.allocate(); r != nil {
+				return r, nil
+			}
 		}
-		currentCount := rp.currentCount.Inc()
-		if currentCount > rp.maxCount {
-			// When we've incremented see if we can still allocate or a concurrent operation has already done so up to the limit.
-			// The current count value may go above max count value, but we will never over-allocate runtimes.
-			// This discrepancy is allowed as it avoids a full mutex locking scenario.
-			break
-		}
-		rp.metrics.GaugeJsRuntimes(float64(currentCount))
-		return rp.newFn(), nil
-	}
 
-	// If we reach here then we were unable to find an available idle runtime, and allocation was not allowed.
-	// Wait as needed.
-	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case r := <-rp.poolCh:
-		return r, nil
+		// If we reach here then we were unable to find an available idle runtime, and allocation was not allowed.
+		// Wait as needed.
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case r := <-rp.poolCh:
+			return r, nil
+		case <-rp.discardedCh:
+			// A runtime was discarded, so a replacement may be allocated.
+		}
+	}
+}
+
+// allocate returns a new runtime, or nil if the pool already holds as many runtimes as allowed.
+func (rp *RuntimeProviderJS) allocate() *RuntimeJS {
+	for {
+		currentCount := rp.currentCount.Load()
+		if currentCount >= rp.maxCount {
+			// No further runtime allocation allowed.
+			return nil
+		}
+		// The count never goes above the max count, even briefly, so capacity freed by a discarded runtime is never lost.
+		if rp.currentCount.CompareAndSwap(currentCount, currentCount+1) {
+			rp.metrics.GaugeJsRuntimes(float64(currentCount + 1))
+			return rp.newFn()
+		}
 	}
 }
 
 func (rp *RuntimeProviderJS) Put(r *RuntimeJS) {
+	if r.discard {
+		// The runtime is not returned to the pool, and its place is freed so a replacement is allocated when needed.
+		currentCount := rp.currentCount.Dec()
+		rp.metrics.GaugeJsRuntimes(float64(currentCount))
+		select {
+		case rp.discardedCh <- struct{}{}:
+		default:
+			// Enough discards are already pending to wake any waiting callers.
+		}
+		return
+	}
+
 	select {
 	case rp.poolCh <- r:
 		// Runtime is successfully returned to the pool.
@@ -838,6 +892,7 @@ func NewRuntimeProviderJS(ctx context.Context, logger, startupLogger *zap.Logger
 		router:               router,
 		metrics:              metrics,
 		poolCh:               make(chan *RuntimeJS, config.GetRuntime().JsMaxCount),
+		discardedCh:          make(chan struct{}, config.GetRuntime().JsMaxCount),
 		maxCount:             uint32(config.GetRuntime().JsMaxCount),
 		currentCount:         atomic.NewUint32(uint32(config.GetRuntime().JsMinCount)),
 		storageIndex:         storageIndex,
