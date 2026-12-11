@@ -104,7 +104,6 @@ type ConsoleServer struct {
 	api                  *ApiServer
 	rpcMethodCache       *rpcReflectCache
 	cookie               string
-	httpClient           *http.Client
 	satori               *satori.SatoriClient
 }
 
@@ -172,7 +171,6 @@ func StartConsoleServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.D
 		storageIndex:         storageIndex,
 		api:                  api,
 		cookie:               cookie,
-		httpClient:           &http.Client{Timeout: 5 * time.Second},
 		satori:               satoriClient,
 	}
 
