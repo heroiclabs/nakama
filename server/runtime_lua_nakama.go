@@ -294,6 +294,7 @@ func (n *RuntimeLuaNakamaModule) Loader(l *lua.LState) int {
 		"purchase_validate_samsung":                 n.purchaseValidateSamsung,
 		"purchase_get_by_transaction_id":            n.purchaseGetByTransactionId,
 		"purchases_list":                            n.purchasesList,
+		"purchases_store":                           n.purchasesStore,
 		"subscription_validate_apple":               n.subscriptionValidateApple,
 		"subscription_validate_google":              n.subscriptionValidateGoogle,
 		"subscription_get_by_product_id":            n.subscriptionGetByProductId,
@@ -8524,6 +8525,134 @@ func (n *RuntimeLuaNakamaModule) purchaseGetByTransactionId(l *lua.LState) int {
 
 	l.Push(purchaseToLuaTable(l, purchase))
 	return 1
+}
+
+// @group purchases
+// @summary Stores a batch of purchases without validating them against their store. Use it for purchases validated by other means, such as an external service or a migration. The batch is stored in a single operation, and an invalid purchase fails the whole batch.
+// @param purchases(type=table) The purchases to store, with unique transaction IDs. Each has user_id, transaction_id, product_id, store (a built-in store name, a registered IAP provider name or a store code), purchase_time (UNIX seconds), and optionally refund_time (UNIX seconds) and environment (UNKNOWN, SANDBOX or PRODUCTION).
+// @return purchases(table) The stored purchases, in input order. A purchase whose transaction ID was already stored is returned as stored with a seen_before flag, only its refund time is updated.
+// @return error(error) An optional error value if an error occurred.
+func (n *RuntimeLuaNakamaModule) purchasesStore(l *lua.LState) int {
+	purchasesTable := l.CheckTable(1)
+	size := purchasesTable.Len()
+	if size == 0 {
+		l.ArgError(1, "expects at least one purchase")
+		return 0
+	}
+
+	ins := make([]*runtime.PurchaseStoreInput, 0, size)
+	for i := 1; i <= size; i++ {
+		purchaseTable, ok := purchasesTable.RawGetInt(i).(*lua.LTable)
+		if !ok {
+			l.ArgError(1, fmt.Sprintf("purchase %d: expects a purchase table", i))
+			return 0
+		}
+		in, err := n.purchaseStoreInputFromLuaTable(purchaseTable)
+		if err != nil {
+			l.ArgError(1, fmt.Sprintf("purchase %d: %s", i, err.Error()))
+			return 0
+		}
+		ins = append(ins, in)
+	}
+
+	purchases, err := StorePurchases(l.Context(), n.logger, n.db, n.iapProviderRegistry, ins)
+	if err != nil {
+		l.RaiseError("error storing purchases: %v", err.Error())
+		return 0
+	}
+
+	results := l.CreateTable(len(purchases), 0)
+	for i, purchase := range purchases {
+		results.RawSetInt(i+1, purchaseToLuaTable(l, purchase))
+	}
+	l.Push(results)
+	return 1
+}
+
+func (n *RuntimeLuaNakamaModule) purchaseStoreInputFromLuaTable(purchaseTable *lua.LTable) (*runtime.PurchaseStoreInput, error) {
+	in := &runtime.PurchaseStoreInput{}
+	storeSet := false
+	var conversionErr error
+	purchaseTable.ForEach(func(k, v lua.LValue) {
+		if conversionErr != nil {
+			return
+		}
+
+		switch k.String() {
+		case "user_id":
+			if v.Type() != lua.LTString {
+				conversionErr = errors.New("expects user_id to be string")
+				return
+			}
+			in.UserId = v.String()
+		case "transaction_id":
+			if v.Type() != lua.LTString {
+				conversionErr = errors.New("expects transaction_id to be string")
+				return
+			}
+			in.TransactionId = v.String()
+		case "product_id":
+			if v.Type() != lua.LTString {
+				conversionErr = errors.New("expects product_id to be string")
+				return
+			}
+			in.ProductId = v.String()
+		case "store":
+			switch v.Type() {
+			case lua.LTString:
+				store := v.String()
+				if code, found := api.StoreProvider_value[store]; found {
+					in.Store = api.StoreProvider(code)
+				} else if provider := n.iapProviderRegistry.Get(store); provider != nil {
+					in.Store = api.StoreProvider(provider.storeCode)
+				} else {
+					conversionErr = fmt.Errorf("expects store to be a built-in store or a registered IAP provider name: %q", store)
+					return
+				}
+			case lua.LTNumber:
+				in.Store = api.StoreProvider(lua.LVAsNumber(v))
+			default:
+				conversionErr = errors.New("expects store to be string or number")
+				return
+			}
+			storeSet = true
+		case "purchase_time":
+			if v.Type() != lua.LTNumber {
+				conversionErr = errors.New("expects purchase_time to be number")
+				return
+			}
+			if purchaseTime := int64(lua.LVAsNumber(v)); purchaseTime > 0 {
+				in.PurchaseTime = time.Unix(purchaseTime, 0)
+			}
+		case "refund_time":
+			if v.Type() != lua.LTNumber {
+				conversionErr = errors.New("expects refund_time to be number")
+				return
+			}
+			if refundTime := int64(lua.LVAsNumber(v)); refundTime > 0 {
+				in.RefundTime = time.Unix(refundTime, 0)
+			}
+		case "environment":
+			if v.Type() != lua.LTString {
+				conversionErr = errors.New("expects environment to be string")
+				return
+			}
+			code, found := api.StoreEnvironment_value[strings.ToUpper(v.String())]
+			if !found {
+				conversionErr = errors.New("expects environment to be UNKNOWN, SANDBOX or PRODUCTION")
+				return
+			}
+			in.Environment = api.StoreEnvironment(code)
+		}
+	})
+	if conversionErr != nil {
+		return nil, conversionErr
+	}
+	if !storeSet {
+		return nil, errors.New("expects store to be set")
+	}
+
+	return in, nil
 }
 
 // @group purchases

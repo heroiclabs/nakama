@@ -4,6 +4,9 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Added
+- New runtime function to store a batch of purchases without validating them against their store.
+
 ### Changed
 - More consistent time and memory performance in default matchmaker selection.
 - Stop HTTP RPC error responses from including the JavaScript runtime stack trace.
