@@ -187,25 +187,97 @@ func TestLocalGatewayErrorCodes(t *testing.T) {
 }
 
 func TestLocalGatewayContextDone(t *testing.T) {
-	conn, recorded := newTestLocalGatewayConn(zap.NewNop(), func(ctx context.Context, in *api.Rpc) (*api.Rpc, error) {
-		<-ctx.Done()
-		// Handlers commonly surface a context error as some other error, such as a failed database query.
-		return nil, status.Error(codes.Internal, "query failed")
-	}, nil, math.MaxInt32)
+	for _, handlerFails := range []bool{true, false} {
+		name := "handler succeeds"
+		if handlerFails {
+			name = "handler fails"
+		}
+		t.Run(name, func(t *testing.T) {
+			var cancel context.CancelFunc
+			conn, recorded := newTestLocalGatewayConn(zap.NewNop(), func(ctx context.Context, in *api.Rpc) (*api.Rpc, error) {
+				if in.Id == "cancel" {
+					cancel()
+				}
+				<-ctx.Done()
+				if handlerFails {
+					// Handlers commonly surface a context error as some other error, such as a failed database query.
+					return nil, status.Error(codes.Internal, "query failed")
+				}
+				// A handler that ignores the context still has its result discarded.
+				return &api.Rpc{Id: "late"}, nil
+			}, nil, math.MaxInt32)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-	defer cancel()
-	err := conn.Invoke(ctx, testLocalGatewayMethod, &api.Rpc{}, &api.Rpc{})
+			var ctx context.Context
+			ctx, cancel = context.WithTimeout(context.Background(), 10*time.Millisecond)
+			defer cancel()
+			reply := &api.Rpc{}
+			err := conn.Invoke(ctx, testLocalGatewayMethod, &api.Rpc{}, reply)
+			assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+			assert.Empty(t, reply.Id)
+
+			ctx, cancel = context.WithCancel(context.Background())
+			defer cancel()
+			err = conn.Invoke(ctx, testLocalGatewayMethod, &api.Rpc{Id: "cancel"}, reply)
+			assert.Equal(t, codes.Canceled, status.Code(err))
+			assert.Empty(t, reply.Id)
+
+			require.Len(t, *recorded, 2)
+			assert.Equal(t, codes.DeadlineExceeded, (*recorded)[0].code)
+			assert.Equal(t, codes.Canceled, (*recorded)[1].code)
+			assert.Zero(t, (*recorded)[0].sentBytes)
+			assert.Zero(t, (*recorded)[1].sentBytes)
+		})
+	}
+}
+
+func TestLocalGatewayContextAlreadyDone(t *testing.T) {
+	var calls int
+	interceptor := func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		calls++
+		return handler(ctx, req)
+	}
+	conn, recorded := newTestLocalGatewayConn(zap.NewNop(), func(ctx context.Context, in *api.Rpc) (*api.Rpc, error) {
+		calls++
+		return &api.Rpc{Id: "handled"}, nil
+	}, interceptor, math.MaxInt32)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+
+	reply := &api.Rpc{}
+	err := conn.Invoke(cancelled, testLocalGatewayMethod, &api.Rpc{}, reply)
+	assert.Equal(t, codes.Canceled, status.Code(err))
+	err = conn.Invoke(expired, testLocalGatewayMethod, &api.Rpc{}, reply)
 	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 
-	ctx, cancel = context.WithCancel(context.Background())
-	cancel()
-	err = conn.Invoke(ctx, testLocalGatewayMethod, &api.Rpc{}, &api.Rpc{})
-	assert.Equal(t, codes.Canceled, status.Code(err))
-
+	assert.Zero(t, calls, "neither the interceptor nor the handler may run once the context has ended")
+	assert.Empty(t, reply.Id)
 	require.Len(t, *recorded, 2)
-	assert.Equal(t, codes.DeadlineExceeded, (*recorded)[0].code)
-	assert.Equal(t, codes.Canceled, (*recorded)[1].code)
+	assert.Equal(t, codes.Canceled, (*recorded)[0].code)
+	assert.Equal(t, codes.DeadlineExceeded, (*recorded)[1].code)
+}
+
+func TestLocalGatewayRequestInvalidUTF8(t *testing.T) {
+	var handled []string
+	conn, recorded := newTestLocalGatewayConn(zap.NewNop(), func(ctx context.Context, in *api.Rpc) (*api.Rpc, error) {
+		handled = append(handled, in.Id)
+		return &api.Rpc{}, nil
+	}, nil, math.MaxInt32)
+
+	// The gateway does not validate strings taken from URL path and query parameters, such as "%FF".
+	err := conn.Invoke(context.Background(), testLocalGatewayMethod, &api.Rpc{Id: "\xff"}, &api.Rpc{})
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Equal(t, "grpc: error while marshaling: string field contains invalid UTF-8", status.Convert(err).Message())
+
+	require.NoError(t, conn.Invoke(context.Background(), testLocalGatewayMethod, &api.Rpc{Id: "café"}, &api.Rpc{}))
+
+	assert.Equal(t, []string{"café"}, handled, "only the valid request may reach the handler")
+	require.Len(t, *recorded, 2)
+	assert.Equal(t, codes.Internal, (*recorded)[0].code)
+	assert.Zero(t, (*recorded)[0].recvBytes)
+	assert.Equal(t, codes.OK, (*recorded)[1].code)
 }
 
 func TestLocalGatewayHandlerPanic(t *testing.T) {
