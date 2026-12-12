@@ -889,6 +889,8 @@ func upsertSubscription(ctx context.Context, db *sql.Tx, sub *storageSubscriptio
 		return errSubscriptionOwnedByAnotherStore
 	case sub.store == api.StoreProvider_APPLE_APP_STORE && sub.refundTime.Unix() != 0 && sub.expireTime.Before(dbExpireTime.Time):
 		// A refund of an earlier Apple transaction, keep the newer period, which was paid for separately.
+		// The stored expiry may include a billing grace period extension, so a refund of the latest transaction while in
+		// grace period is also treated as an earlier one, and access is kept until the grace period ends. This is accepted.
 		sub.productId = dbProductId
 		sub.expireTime = dbExpireTime.Time
 		sub.refundTime = dbRefundTime.Time
@@ -921,7 +923,8 @@ DO
 		update_time = now(),
 		raw_response = coalesce(to_jsonb(nullif($8, '')), subscription.raw_response::jsonb),
 		raw_notification = coalesce(to_jsonb(nullif($9, '')), subscription.raw_notification::jsonb),
-		-- Not a newer period, so an earlier refund still applies. Done here so it also holds against a concurrent first insert.
+		-- Not a newer period, so an earlier refund still applies. Done here rather than in the reconciliation above so it
+		-- also holds against a concurrent first insert, which the SELECT ... FOR UPDATE cannot lock.
 		refund_time = CASE
 			WHEN EXCLUDED.refund_time = '1970-01-01 00:00:00+00'
 				AND EXCLUDED.expire_time <= subscription.expire_time
@@ -1521,8 +1524,6 @@ func appleSubscriptionNotificationType(notificationType, subtype string) runtime
 	case "EXPIRED", "REVOKE":
 		// EXPIRED subtypes: VOLUNTARY, BILLING_RETRY, PRICE_INCREASE, PRODUCT_NOT_FOR_SALE.
 		return runtime.IAPNotificationExpired
-	case "REFUND":
-		return runtime.IAPNotificationRefunded
 	default:
 		return 0
 	}
@@ -1609,7 +1610,7 @@ func googleSubscriptionNotificationType(googleType runtime.GoogleSubscriptionNot
 	switch googleType {
 	case runtime.GoogleSubscriptionPurchased:
 		return runtime.IAPNotificationSubscribed
-	case runtime.GoogleSubscriptionRenewed, runtime.GoogleSubscriptionRecovered, runtime.GoogleSubscriptionRestarted:
+	case runtime.GoogleSubscriptionRenewed, runtime.GoogleSubscriptionRecovered:
 		return runtime.IAPNotificationRenewed
 	case runtime.GoogleSubscriptionDeferred:
 		// The renewal date was extended by the developer.
@@ -1618,17 +1619,19 @@ func googleSubscriptionNotificationType(googleType runtime.GoogleSubscriptionNot
 		return runtime.IAPNotificationCancelled
 	case runtime.GoogleSubscriptionExpired:
 		return runtime.IAPNotificationExpired
-	case runtime.GoogleSubscriptionRevoked:
-		return runtime.IAPNotificationRefunded
 	case runtime.GoogleSubscriptionInGracePeriod:
 		return runtime.IAPNotificationInGracePeriod
 	case runtime.GoogleSubscriptionOnHold, runtime.GoogleSubscriptionPaused:
 		return runtime.IAPNotificationOnHold
+	case runtime.GoogleSubscriptionRestarted:
+		// Auto-renewal was re-enabled, nothing was billed and the entitlement is unchanged, like Apple's AUTO_RENEW_ENABLED.
+		return 0
+	case runtime.GoogleSubscriptionRevoked:
+		// A revocation is always refunded, and Google also sends a voided purchase notification for it, which invokes the
+		// Refunded hook. The refund is still stored here so access ends with whichever notification arrives first.
+		return 0
 	case runtime.GoogleSubscriptionPauseScheduleChanged, runtime.GoogleSubscriptionPriceChangeConfirmed, runtime.GoogleSubscriptionPriceChangeUpdated:
 		// These don't change the subscription entitlement or expiry.
-		return 0
-	case runtime.GoogleSubscriptionPendingPurchaseCanceled:
-		// A pending purchase was canceled before the subscription was ever active.
 		return 0
 	default:
 		return 0
@@ -1675,6 +1678,14 @@ func googleNotificationHandler(logger *zap.Logger, db *sql.DB, config *IAPGoogle
 
 		switch {
 		case googleNotification.SubscriptionNotification != nil:
+			if googleNotification.SubscriptionNotification.NotificationType == runtime.GoogleSubscriptionPendingPurchaseCanceled {
+				// A pending purchase was canceled, it never granted anything. Its linked purchase token may point at an
+				// active subscription, which must not be overwritten with the canceled purchase.
+				loggerWithNotification.Debug("Skipping Google IAP pending purchase canceled notification")
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+
 			gSubscription, _, err := iap.GetSubscriptionV2Google(r.Context(), httpc, config.ClientEmail, config.PrivateKey, googleNotification.PackageName, googleNotification.SubscriptionNotification.PurchaseToken)
 			if err != nil {
 				if vErr, ok := errors.AsType[*iap.ValidationError](err); ok {
@@ -1741,7 +1752,7 @@ func googleNotificationHandler(logger *zap.Logger, db *sql.DB, config *IAPGoogle
 
 			// Always store the subscription state returned by Google, the notification type only determines what is reported to the hook.
 			notificationType := googleSubscriptionNotificationType(googleNotification.SubscriptionNotification.NotificationType)
-			if notificationType == runtime.IAPNotificationRefunded {
+			if googleNotification.SubscriptionNotification.NotificationType == runtime.GoogleSubscriptionRevoked {
 				storageSub.refundTime = time.Now()
 			}
 
