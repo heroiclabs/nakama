@@ -136,7 +136,7 @@ func (m *LocalMatchmaker) processDefault(activeIndexCount int, activeIndexesCopy
 			}
 
 			if !threshold && m.config.GetMatchmaker().RevPrecision {
-				outerMutualMatch, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex.ParsedQuery, hit.ID, ticket)
+				outerMutualMatch, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex, activeIndex)
 				if err != nil {
 					m.logger.Error("error validating mutual match", zap.Error(err))
 					continue
@@ -175,7 +175,13 @@ func (m *LocalMatchmaker) processDefault(activeIndexCount int, activeIndexesCopy
 							break
 						}
 						if !threshold && m.config.GetMatchmaker().RevPrecision {
-							entryMatchesSearchHitQuery, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex.ParsedQuery, hit.ID, entry.Ticket)
+							// MatchmakerEntry does not have the query, read it out of indexes.
+							entriesIndexEntry, entriesIndexEntryFound := indexesCopy[entry.Ticket]
+							entryIndex := entriesIndexEntry
+							if !entriesIndexEntryFound {
+								entryIndex = &MatchmakerIndex{Ticket: entry.Ticket}
+							}
+							entryMatchesSearchHitQuery, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex, entryIndex)
 							if err != nil {
 								mutualMatchConflict = true
 								m.logger.Error("error validating mutual match", zap.Error(err))
@@ -185,9 +191,8 @@ func (m *LocalMatchmaker) processDefault(activeIndexCount int, activeIndexesCopy
 								// This search hit is not a mutual match with the outer ticket.
 								break
 							}
-							// MatchmakerEntry does not have the query, read it out of indexes.
-							if entriesIndexEntry, ok := indexesCopy[entry.Ticket]; ok {
-								searchHitMatchesEntryQuery, err := validateMatch(m.ctx, m.revCache, indexReader, entriesIndexEntry.ParsedQuery, entry.Ticket, hit.ID)
+							if entriesIndexEntryFound {
+								searchHitMatchesEntryQuery, err := validateMatch(m.ctx, m.revCache, indexReader, entriesIndexEntry, hitIndex)
 								if err != nil {
 									mutualMatchConflict = true
 									m.logger.Error("error validating mutual match", zap.Error(err))
@@ -426,7 +431,7 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 			}
 
 			if !threshold && m.config.GetMatchmaker().RevPrecision {
-				outerMutualMatch, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex.ParsedQuery, hit.ID, ticket)
+				outerMutualMatch, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex, index)
 				if err != nil {
 					m.logger.Error("error validating mutual match", zap.Error(err))
 					continue
@@ -494,7 +499,7 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 			// Check for session ID or mutual match conflicts.
 			var sessionIdConflict, mutualMatchConflict bool
 			sessionIDs := make(map[string]struct{}, index.MaxCount-index.Count)
-			parsedQueries := make(map[string]bluge.Query, index.MaxCount-index.Count)
+			otherIndexes := make(map[string]*MatchmakerIndex, index.MaxCount-index.Count)
 			for _, hitIndex := range hitIndexes {
 				for sessionID := range hitIndex.SessionIDs {
 					// Check for session ID conflicts.
@@ -506,8 +511,8 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 
 					// Check for mutual match conflicts.
 					if !threshold && m.config.GetMatchmaker().RevPrecision {
-						for otherTicket, parsedQuery := range parsedQueries {
-							entryMatchesSearchHitQuery, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex.ParsedQuery, hitIndex.Ticket, otherTicket)
+						for _, otherIndex := range otherIndexes {
+							entryMatchesSearchHitQuery, err := validateMatch(m.ctx, m.revCache, indexReader, hitIndex, otherIndex)
 							if err != nil {
 								mutualMatchConflict = true
 								m.logger.Error("error validating mutual match", zap.Error(err))
@@ -517,7 +522,7 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 								// This hit is not a mutual match with the other ticket.
 								break
 							}
-							entryMatchesSearchHitQuery, err = validateMatch(m.ctx, m.revCache, indexReader, parsedQuery, otherTicket, hitIndex.Ticket)
+							entryMatchesSearchHitQuery, err = validateMatch(m.ctx, m.revCache, indexReader, otherIndex, hitIndex)
 							if err != nil {
 								mutualMatchConflict = true
 								m.logger.Error("error validating mutual match", zap.Error(err))
@@ -531,7 +536,7 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 						if mutualMatchConflict {
 							break
 						}
-						parsedQueries[hitIndex.Ticket] = hitIndex.ParsedQuery
+						otherIndexes[hitIndex.Ticket] = hitIndex
 					}
 				}
 				if sessionIdConflict || mutualMatchConflict {
