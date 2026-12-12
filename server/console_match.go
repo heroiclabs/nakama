@@ -98,15 +98,14 @@ func (s *ConsoleServer) ListMatches(ctx context.Context, in *console.ListMatches
 func (s *ConsoleServer) GetMatchState(ctx context.Context, in *console.MatchStateRequest) (*console.MatchState, error) {
 	logger, _ := LoggerWithTraceId(ctx, s.logger)
 	// Validate the match ID.
-	matchIDComponents := strings.SplitN(in.GetId(), ".", 2)
-	if len(matchIDComponents) != 2 {
+	matchIDStr, node, valid := strings.Cut(in.GetId(), ".")
+	if !valid {
 		return nil, status.Error(codes.InvalidArgument, "Invalid match ID.")
 	}
-	matchID, err := uuid.FromString(matchIDComponents[0])
+	matchID, err := uuid.FromString(matchIDStr)
 	if err != nil {
 		return nil, status.Error(codes.InvalidArgument, "Invalid match ID.")
 	}
-	node := matchIDComponents[1]
 	if node == "" {
 		// Relayed matches don't have a state.
 		return &console.MatchState{State: ""}, nil

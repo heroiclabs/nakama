@@ -968,10 +968,6 @@ func (n *RuntimeLuaNakamaModule) cronNext(l *lua.LState) int {
 		return 0
 	}
 	timestamp := l.CheckInt64(2)
-	if timestamp == 0 {
-		l.ArgError(1, "expects timestamp in seconds")
-		return 0
-	}
 
 	expr, err := cronexpr.Parse(expression)
 	if err != nil {
@@ -998,10 +994,6 @@ func (n *RuntimeLuaNakamaModule) cronPrev(l *lua.LState) int {
 		return 0
 	}
 	timestamp := l.CheckInt64(2)
-	if timestamp == 0 {
-		l.ArgError(1, "expects timestamp in seconds")
-		return 0
-	}
 
 	expr, err := cronexpr.Parse(expression)
 	if err != nil {

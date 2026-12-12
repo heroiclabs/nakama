@@ -313,7 +313,7 @@ func (ri *RuntimeGoInitializer) RegisterAfterUpdateAccount(fn func(ctx context.C
 	ri.afterReq.afterUpdateAccountFunction = func(ctx context.Context, logger *zap.Logger, traceID, userID, username string, vars map[string]string, expiry int64, clientIP, clientPort string, in *api.UpdateAccountRequest) error {
 		ctx = NewRuntimeGoContext(ctx, ri.node, ri.version, ri.env, RuntimeExecutionModeAfter, nil, nil, traceID, expiry, userID, username, vars, "", clientIP, clientPort, "")
 		loggerFields := map[string]any{"api_id": "updateaccount", "mode": RuntimeExecutionModeAfter.String()}
-		return fn(ctx, RuntimeLoggerWithTraceId(ctx, RuntimeLoggerWithTraceId(ctx, ri.logger.WithFields(loggerFields))), ri.db, ri.nk, in)
+		return fn(ctx, RuntimeLoggerWithTraceId(ctx, ri.logger.WithFields(loggerFields)), ri.db, ri.nk, in)
 	}
 	return nil
 }

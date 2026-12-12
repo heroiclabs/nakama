@@ -15,18 +15,20 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/gofrs/uuid/v5"
-	"github.com/gorilla/websocket"
 	"github.com/heroiclabs/nakama-common/rtapi"
 	"github.com/heroiclabs/nakama-common/runtime"
-	"go.uber.org/atomic"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -34,15 +36,40 @@ import (
 
 var ErrSessionQueueFull = errors.New("session outgoing queue full")
 
+var (
+	errSessionWSPongTimeout  = errors.New("client did not respond within pong wait")
+	errSessionWSWriteTimeout = errors.New("client did not accept data within write wait")
+
+	sessionWSClockBase = time.Now()
+
+	sessionWSReadBufferPool = sync.Pool{
+		New: func() any {
+			return new(bytes.Buffer)
+		},
+	}
+)
+
+const sessionWSReadBufferPoolMaxCap = 64 * 1024
+
+// The configured close ack wait is capped at the time the WebSocket library itself waits for a close acknowledgement.
+const sessionWSMaxCloseAckWait = 5 * time.Second
+
+func releaseSessionWSReadBuffer(buf *bytes.Buffer) {
+	if buf.Cap() > sessionWSReadBufferPoolMaxCap {
+		return
+	}
+	buf.Reset()
+	sessionWSReadBufferPool.Put(buf)
+}
+
 type sessionWS struct {
-	sync.Mutex
 	logger     *zap.Logger
 	config     Config
 	id         uuid.UUID
 	format     SessionFormat
 	headers    map[string][]string
 	userID     uuid.UUID
-	username   *atomic.String
+	username   atomic.Pointer[string]
 	vars       map[string]string
 	expiry     int64
 	clientIP   string
@@ -54,11 +81,12 @@ type sessionWS struct {
 
 	protojsonMarshaler   *protojson.MarshalOptions
 	protojsonUnmarshaler *protojson.UnmarshalOptions
-	wsMessageType        int
+	wsMessageType        websocket.MessageType
 	pingPeriodDuration   time.Duration
 	pongWaitDuration     time.Duration
 	writeWaitDuration    time.Duration
 	closeAckWaitDuration time.Duration
+	pingBackoffThreshold int
 
 	sessionRegistry SessionRegistry
 	statusRegistry  StatusRegistry
@@ -68,18 +96,29 @@ type sessionWS struct {
 	pipeline        *Pipeline
 	runtime         *Runtime
 
-	stopped                bool
-	closeSentCAS           *atomic.Uint32
-	closeWaitCh            chan struct{}
-	conn                   *websocket.Conn
-	receivedMessageCounter int
-	pingTimer              *time.Timer
-	pingTimerCAS           *atomic.Uint32
-	outgoingCh             chan []byte
-	closeMu                sync.Mutex
+	// The WebSocket connection is safe for concurrent use. Reads never share a lock with writes, so a slow client write
+	// cannot delay processing of messages received from that client.
+	conn *websocket.Conn
+	// The network connection underneath the WebSocket connection. It is only ever closed directly, which interrupts any
+	// read or write in progress immediately without waiting on WebSocket library locks or its internal timeouts.
+	netConn net.Conn
+
+	stopped      atomic.Bool
+	abortErr     atomic.Pointer[error]
+	pingInFlight atomic.Bool
+	// Every timer runs its function on its own goroutine when it fires, none of them ever stall reads or writes.
+	pingTimer     *time.Timer
+	pongTimer     *time.Timer
+	writeTimer    *time.Timer
+	writeDeadline atomic.Int64
+	// Held by the outgoing routine around each queued message write, and by Close while it writes final messages, so
+	// nothing queued is written after them. Only those two ever contend for it, and only while a session closes.
+	writeMu    sync.Mutex
+	outgoingCh chan []byte
+	closeMu    sync.Mutex
 }
 
-func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessionID, userID uuid.UUID, username, tokenId string, headers map[string][]string, vars map[string]string, tokenExpiry, tokenIssuedAt int64, clientIP, clientPort, lang string, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, conn *websocket.Conn, sessionRegistry SessionRegistry, statusRegistry StatusRegistry, matchmaker Matchmaker, tracker Tracker, metrics Metrics, pipeline *Pipeline, runtime *Runtime) Session {
+func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessionID, userID uuid.UUID, username, tokenId string, headers map[string][]string, vars map[string]string, tokenExpiry, tokenIssuedAt int64, clientIP, clientPort, lang string, protojsonMarshaler *protojson.MarshalOptions, protojsonUnmarshaler *protojson.UnmarshalOptions, conn *websocket.Conn, netConn net.Conn, sessionRegistry SessionRegistry, statusRegistry StatusRegistry, matchmaker Matchmaker, tracker Tracker, metrics Metrics, pipeline *Pipeline, runtime *Runtime) *sessionWS {
 	sessionLogger := logger.With(zap.String("uid", userID.String()), zap.String("sid", sessionID.String()))
 
 	sessionLogger.Info("New WebSocket session connected", zap.Uint8("format", uint8(format)))
@@ -87,19 +126,18 @@ func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessi
 	ctx, ctxCancelFn := context.WithCancel(context.Background())
 	ctx = populateCtx(ctx, userID, username, tokenId, vars, tokenExpiry, tokenIssuedAt)
 
-	wsMessageType := websocket.TextMessage
+	wsMessageType := websocket.MessageText
 	if format == SessionFormatProtobuf {
-		wsMessageType = websocket.BinaryMessage
+		wsMessageType = websocket.MessageBinary
 	}
 
-	return &sessionWS{
+	s := &sessionWS{
 		logger:     sessionLogger,
 		config:     config,
 		id:         sessionID,
 		format:     format,
 		headers:    headers,
 		userID:     userID,
-		username:   atomic.NewString(username),
 		vars:       vars,
 		expiry:     tokenExpiry,
 		clientIP:   clientIP,
@@ -115,7 +153,8 @@ func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessi
 		pingPeriodDuration:   time.Duration(config.GetSocket().PingPeriodMs) * time.Millisecond,
 		pongWaitDuration:     time.Duration(config.GetSocket().PongWaitMs) * time.Millisecond,
 		writeWaitDuration:    time.Duration(config.GetSocket().WriteWaitMs) * time.Millisecond,
-		closeAckWaitDuration: time.Duration(config.GetSocket().CloseAckWaitMs) * time.Millisecond,
+		closeAckWaitDuration: min(time.Duration(config.GetSocket().CloseAckWaitMs)*time.Millisecond, sessionWSMaxCloseAckWait),
+		pingBackoffThreshold: config.GetSocket().PingBackoffThreshold,
 
 		sessionRegistry: sessionRegistry,
 		statusRegistry:  statusRegistry,
@@ -125,15 +164,25 @@ func NewSessionWS(logger *zap.Logger, config Config, format SessionFormat, sessi
 		pipeline:        pipeline,
 		runtime:         runtime,
 
-		stopped:                false,
-		closeSentCAS:           atomic.NewUint32(0),
-		closeWaitCh:            make(chan struct{}),
-		conn:                   conn,
-		receivedMessageCounter: config.GetSocket().PingBackoffThreshold,
-		pingTimer:              time.NewTimer(time.Duration(config.GetSocket().PingPeriodMs) * time.Millisecond),
-		pingTimerCAS:           atomic.NewUint32(1),
-		outgoingCh:             make(chan []byte, config.GetSocket().OutgoingQueueSize),
+		conn:       conn,
+		netConn:    netConn,
+		outgoingCh: make(chan []byte, config.GetSocket().OutgoingQueueSize),
 	}
+	s.username.Store(&username)
+
+	// Timers start disarmed. Consume arms the keep alive timers, and each outgoing write arms the write timer.
+	s.pingTimer = newStoppedTimer(s.ping)
+	s.pongTimer = newStoppedTimer(s.pongTimeout)
+	s.writeTimer = newStoppedTimer(s.writeTimeout)
+
+	return s
+}
+
+// newStoppedTimer returns a timer that is not armed until Reset, and then runs fn on its own goroutine when it fires.
+func newStoppedTimer(fn func()) *time.Timer {
+	t := time.AfterFunc(math.MaxInt64, fn)
+	t.Stop()
+	return t
 }
 
 func (s *sessionWS) Logger() *zap.Logger {
@@ -165,11 +214,11 @@ func (s *sessionWS) Context() context.Context {
 }
 
 func (s *sessionWS) Username() string {
-	return s.username.Load()
+	return *s.username.Load()
 }
 
 func (s *sessionWS) SetUsername(username string) {
-	s.username.Store(username)
+	s.username.Store(&username)
 }
 
 func (s *sessionWS) Vars() map[string]string {
@@ -187,68 +236,66 @@ func (s *sessionWS) Expiry() int64 {
 func (s *sessionWS) Consume() {
 	// Fire an event for session start.
 	if fn := s.runtime.EventSessionStart(); fn != nil {
-		fn(s.ctx, s.userID.String(), s.username.Load(), s.headers, s.vars, s.expiry, s.id.String(), s.clientIP, s.clientPort, s.lang, time.Now().UTC().Unix())
+		fn(s.ctx, s.userID.String(), s.Username(), s.headers, s.vars, s.expiry, s.id.String(), s.clientIP, s.clientPort, s.lang, time.Now().UTC().Unix())
 	}
 
 	s.conn.SetReadLimit(s.config.GetSocket().MaxMessageSizeBytes)
-	if err := s.conn.SetReadDeadline(time.Now().Add(s.pongWaitDuration)); err != nil {
-		s.logger.Warn("Failed to set initial read deadline", zap.Error(err))
-		s.Close("failed to set initial read deadline", runtime.PresenceReasonDisconnect)
-		return
-	}
-	s.conn.SetPongHandler(func(string) error {
-		s.maybeResetPingTimer()
-		return nil
-	})
-	s.conn.SetCloseHandler(func(code int, text string) error {
-		if s.closeSentCAS.CompareAndSwap(0, 1) {
-			message := websocket.FormatCloseMessage(code, "")
-			_ = s.conn.WriteControl(websocket.CloseMessage, message, time.Now().Add(s.pongWaitDuration))
-		} else {
-			close(s.closeWaitCh)
-		}
-		return nil
-	})
+
+	// Start enforcing the pong wait, and schedule the first ping.
+	s.resetKeepAlive()
 
 	// Start a routine to process outbound messages.
 	go s.processOutgoing()
 
+	var readFailed bool
 	var reason string
-	var data []byte
+	var size int
+	receivedMessageCounter := s.pingBackoffThreshold
 
 IncomingLoop:
 	for {
-		var messageType int
-		var err error
-		messageType, data, err = s.conn.ReadMessage()
+		size = 0
+
+		// Reads use a context with no Done channel, so the WebSocket library does not register and remove a cancellation
+		// callback for every frame it reads. A blocked read is interrupted by closing the connection instead.
+		messageType, reader, err := s.conn.Reader(context.Background())
 		if err != nil {
-			// Ignore "normal" WebSocket errors.
-			if !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway, websocket.CloseNoStatusReceived) {
-				// Ignore underlying connection being shut down while read is waiting for data.
-				if opErr, ok := errors.AsType[*net.OpError](err); !ok || !errors.Is(opErr, net.ErrClosed) {
-					s.logger.Debug("Error reading message from client", zap.Error(err))
-					reason = err.Error()
-				}
-			}
+			readFailed = true
+			reason = s.readErrorReason(err)
+			break
+		}
+
+		// A buffer is only taken once a message has started to arrive.
+		buf := sessionWSReadBufferPool.Get().(*bytes.Buffer)
+		_, err = buf.ReadFrom(reader)
+		data := buf.Bytes()
+		size = len(data)
+		if err != nil {
+			releaseSessionWSReadBuffer(buf)
+			readFailed = true
+			reason = s.readErrorReason(err)
+			break
+		}
+
+		if s.stopped.Load() {
+			// The server is closing the session, with its own reason, so nothing more from the client is processed.
+			releaseSessionWSReadBuffer(buf)
 			break
 		}
 
 		if messageType != s.wsMessageType {
+			releaseSessionWSReadBuffer(buf)
 			// Expected text but received binary, or expected binary but received text.
 			// Disconnect client if it attempts to use this kind of mixed protocol mode.
-			s.logger.Debug("Received unexpected WebSocket message type", zap.Int("expected", s.wsMessageType), zap.Int("actual", messageType))
+			s.logger.Debug("Received unexpected WebSocket message type", zap.Int("expected", int(s.wsMessageType)), zap.Int("actual", int(messageType)))
 			reason = "received unexpected WebSocket message type"
 			break
 		}
 
-		s.receivedMessageCounter--
-		if s.receivedMessageCounter <= 0 {
-			s.receivedMessageCounter = s.config.GetSocket().PingBackoffThreshold
-			if !s.maybeResetPingTimer() {
-				// Problems resetting the ping timer indicate an error so we need to close the loop.
-				reason = "error updating ping timer"
-				break
-			}
+		receivedMessageCounter--
+		if receivedMessageCounter <= 0 {
+			receivedMessageCounter = s.pingBackoffThreshold
+			s.resetKeepAlive()
 		}
 
 		request := &rtapi.Envelope{}
@@ -262,65 +309,149 @@ IncomingLoop:
 		}
 		if err != nil {
 			// If the payload is malformed the client is incompatible or misbehaving, either way disconnect it now.
+			// The buffer is not returned to the pool, as the log entry may still refer to its contents.
 			s.logger.Warn("Received malformed payload", zap.Binary("data", data))
 			reason = "received malformed payload"
 			break
 		}
+		// Decoding copies all the data it keeps, the envelope never refers to the buffer.
+		releaseSessionWSReadBuffer(buf)
 
 		switch request.Cid {
 		case "":
-			if !s.pipeline.ProcessRequest(s.logger, s, request) {
+			if !s.processRequest(s.logger, request) {
 				reason = "error processing message"
 				break IncomingLoop
 			}
 		default:
 			requestLogger := s.logger.With(zap.String("cid", request.Cid))
-			if !s.pipeline.ProcessRequest(requestLogger, s, request) {
+			if !s.processRequest(requestLogger, request) {
 				reason = "error processing message"
 				break IncomingLoop
 			}
 		}
 
 		// Update incoming message metrics.
-		s.metrics.Message(int64(len(data)), false)
+		s.metrics.Message(int64(size), false)
 	}
 
 	if reason != "" {
 		// Update incoming message metrics.
-		s.metrics.Message(int64(len(data)), true)
+		s.metrics.Message(int64(size), true)
 	}
 
-	s.Close(reason, runtime.PresenceReasonDisconnect)
+	s.close(reason, runtime.PresenceReasonDisconnect, !readFailed)
 }
 
-func (s *sessionWS) maybeResetPingTimer() bool {
-	// If there's already a reset in progress there's no need to wait.
-	if !s.pingTimerCAS.CompareAndSwap(1, 0) {
-		return true
-	}
-	defer s.pingTimerCAS.CompareAndSwap(0, 1)
-
-	s.Lock()
-	if s.stopped {
-		s.Unlock()
-		return false
-	}
-	// CAS ensures concurrency is not a problem here.
-	if !s.pingTimer.Stop() {
-		select {
-		case <-s.pingTimer.C:
-		default:
+// processRequest processes a message received from the client, and reports whether the session should stay open. A panic
+// while processing is reported as a failure, so the session closes and cleans up straight away, rather than staying
+// connected until it times out.
+func (s *sessionWS) processRequest(logger *zap.Logger, request *rtapi.Envelope) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error("Panic while processing message", zap.Any("panic", r), zap.Stack("stack"))
+			ok = false
 		}
+	}()
+	return s.pipeline.ProcessRequest(logger, s, request)
+}
+
+// readErrorReason classifies an error returned while reading from the client, and returns the reason to close the
+// session with. An empty reason indicates a normal closure.
+func (s *sessionWS) readErrorReason(err error) string {
+	if cause := s.abortCause(); cause != nil {
+		// Report why the connection was aborted, rather than the I/O error resulting from it. This is checked first because
+		// aborting also starts closing the session, which must not make the abort look like a normal closure.
+		s.logger.Debug("Error reading message from client", zap.Error(cause))
+		return cause.Error()
 	}
+	if s.stopped.Load() {
+		// The server is already closing the session, with its own reason. Whatever the client does now is not an error.
+		return ""
+	}
+	switch websocket.CloseStatus(err) {
+	case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
+		// The client closed the connection normally.
+		return ""
+	}
+	s.logger.Debug("Error reading message from client", zap.Error(err))
+	return err.Error()
+}
+
+// resetKeepAlive records that the client has shown it is alive, by answering a ping or by sending enough messages. This
+// extends the pong wait, and postpones the next ping. Safe to call from any goroutine, it never blocks.
+func (s *sessionWS) resetKeepAlive() {
+	if s.stopped.Load() {
+		return
+	}
+	s.pongTimer.Reset(s.pongWaitDuration)
 	s.pingTimer.Reset(s.pingPeriodDuration)
-	err := s.conn.SetReadDeadline(time.Now().Add(s.pongWaitDuration))
-	s.Unlock()
-	if err != nil {
-		s.logger.Warn("Failed to set read deadline", zap.Error(err))
-		s.Close("failed to set read deadline", runtime.PresenceReasonDisconnect)
-		return false
+	if s.stopped.Load() {
+		// Close stopped the timers concurrently, possibly before they were reset above, so ensure they stay stopped.
+		s.pongTimer.Stop()
+		s.pingTimer.Stop()
 	}
-	return true
+}
+
+// ping runs on its own goroutine when the ping timer fires, because sending a ping blocks until the matching pong is
+// read by the session's read loop, or the wait expires.
+func (s *sessionWS) ping() {
+	if s.stopped.Load() || !s.pingInFlight.CompareAndSwap(false, true) {
+		return
+	}
+	defer s.pingInFlight.Store(false)
+
+	ctx, cancel := context.WithTimeout(context.Background(), s.pongWaitDuration)
+	err := s.conn.Ping(ctx)
+	pongWaitExpired := ctx.Err() != nil
+	cancel()
+
+	// A pong arriving late, or not at all, is handled by the pong timer, which also accounts for other client activity.
+	// The library also gives up after its own fixed timeout when the ping cannot be written promptly, for example behind
+	// a slow data write, which is bounded by the write wait instead. A closed connection is handled by whoever closed it.
+	if err == nil || pongWaitExpired || errors.Is(err, context.DeadlineExceeded) || s.stopped.Load() || errors.Is(err, net.ErrClosed) {
+		return
+	}
+	s.logger.Warn("Could not send ping", zap.Error(err))
+	s.abort(fmt.Errorf("could not send ping: %w", err))
+}
+
+// pongTimeout runs on its own goroutine when the client has not shown it is alive within the pong wait.
+func (s *sessionWS) pongTimeout() {
+	if s.stopped.Load() {
+		return
+	}
+	s.abort(errSessionWSPongTimeout)
+}
+
+// writeTimeout runs on its own goroutine when a single outgoing write has not completed within the write wait.
+func (s *sessionWS) writeTimeout() {
+	deadline := s.writeDeadline.Load()
+	if deadline == 0 || int64(time.Since(sessionWSClockBase)) < deadline {
+		return
+	}
+	s.abort(errSessionWSWriteTimeout)
+}
+
+// abort records why the connection must end, then closes the network connection to interrupt any read or write in
+// progress. The first recorded cause is the one reported.
+//
+// It also closes the session, rather than leaving that to the read loop. The read loop may be busy processing a message
+// for a long time, and the session context must be cancelled now so that processing stops for a client that is gone.
+func (s *sessionWS) abort(cause error) {
+	first := s.abortErr.CompareAndSwap(nil, &cause)
+	_ = s.netConn.Close()
+	if first {
+		// Close waits for any write in progress, which closing the network connection above has already interrupted.
+		go s.Close(cause.Error(), runtime.PresenceReasonDisconnect)
+	}
+}
+
+func (s *sessionWS) abortCause() error {
+	if cause := s.abortErr.Load(); cause != nil {
+		return *cause
+	}
+	return nil
 }
 
 func (s *sessionWS) processOutgoing() {
@@ -330,65 +461,53 @@ OutgoingLoop:
 	for {
 		select {
 		case <-s.ctx.Done():
-			// Session is closing, close the outgoing process routine.
-			break OutgoingLoop
-		case <-s.pingTimer.C:
-			// Periodically send pings.
-			if msg, ok := s.pingNow(); !ok {
-				// If ping fails the session will be stopped, clean up the loop.
-				reason = msg
-				break OutgoingLoop
-			}
+			// Session is closing, whoever is closing it is responsible for final messages and cleanup.
+			return
 		case payload := <-s.outgoingCh:
-			s.Lock()
-			if s.stopped {
+			s.writeMu.Lock()
+			if s.stopped.Load() {
 				// The connection may have stopped between the payload being queued on the outgoing channel and reaching here.
 				// If that's the case then abort outgoing processing at this point and exit.
-				s.Unlock()
-				break OutgoingLoop
+				s.writeMu.Unlock()
+				return
 			}
-			// Process the outgoing message queue.
-			if err := s.conn.SetWriteDeadline(time.Now().Add(s.writeWaitDuration)); err != nil {
-				s.Unlock()
-				s.logger.Warn("Failed to set write deadline", zap.Error(err))
-				reason = err.Error()
-				break OutgoingLoop
-			}
-			if err := s.conn.WriteMessage(s.wsMessageType, payload); err != nil {
-				s.Unlock()
+
+			// As with reads, the context has no Done channel so the WebSocket library does no per message cancellation
+			// setup. The write wait is enforced by a reusable timer that aborts the connection if it fires instead.
+			s.writeDeadline.Store(int64(time.Since(sessionWSClockBase) + s.writeWaitDuration))
+			s.writeTimer.Reset(s.writeWaitDuration)
+			err := s.conn.Write(context.Background(), s.wsMessageType, payload)
+			s.writeDeadline.Store(0)
+			s.writeTimer.Stop()
+			s.writeMu.Unlock()
+			if err != nil {
+				cause := s.abortCause()
+				if cause == nil && s.stopped.Load() {
+					// A session close is already in progress.
+					return
+				}
+				if cause == nil && errors.Is(err, net.ErrClosed) {
+					// The WebSocket library closed the connection itself, after a read error or a ping it could not write. The
+					// read loop reports why once it reads again, but it may be busy processing a message for a long time, so
+					// stop that processing now without deciding how the session closes.
+					s.cancelContext()
+					return
+				}
+				if cause != nil {
+					err = cause
+				}
 				s.logger.Warn("Could not write message", zap.Error(err))
 				reason = err.Error()
 				break OutgoingLoop
 			}
-			s.Unlock()
 
 			// Update outgoing message metrics.
 			s.metrics.MessageBytesSent(int64(len(payload)))
 		}
 	}
 
-	s.Close(reason, runtime.PresenceReasonDisconnect)
-}
-
-func (s *sessionWS) pingNow() (string, bool) {
-	s.Lock()
-	if s.stopped {
-		s.Unlock()
-		return "", false
-	}
-	if err := s.conn.SetWriteDeadline(time.Now().Add(s.writeWaitDuration)); err != nil {
-		s.Unlock()
-		s.logger.Warn("Could not set write deadline to ping", zap.Error(err))
-		return err.Error(), false
-	}
-	err := s.conn.WriteMessage(websocket.PingMessage, []byte{})
-	s.Unlock()
-	if err != nil {
-		s.logger.Warn("Could not send ping", zap.Error(err))
-		return err.Error(), false
-	}
-
-	return "", true
+	// The write failed, so the connection cannot deliver final messages or a close handshake either.
+	s.close(reason, runtime.PresenceReasonDisconnect, false)
 }
 
 func (s *sessionWS) Format() SessionFormat {
@@ -404,9 +523,7 @@ func (s *sessionWS) Send(envelope *rtapi.Envelope, reliable bool) error {
 	case SessionFormatJson:
 		fallthrough
 	default:
-		if buf, err := s.protojsonMarshaler.Marshal(envelope); err == nil {
-			payload = buf
-		}
+		payload, err = s.protojsonMarshaler.Marshal(envelope)
 	}
 	if err != nil {
 		s.logger.Warn("Could not marshal envelope", zap.Error(err))
@@ -449,19 +566,26 @@ func (s *sessionWS) CloseUnlock() {
 	s.closeMu.Unlock()
 }
 
-func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes ...*rtapi.Envelope) {
+// cancelContext cancels any ongoing operations tied to this session. Holding the close lock while cancelling ensures
+// operations that check the context under the same lock, such as presence tracking, see a consistent state.
+func (s *sessionWS) cancelContext() {
 	s.CloseLock()
-	// Cancel any ongoing operations tied to this session.
 	s.ctxCancelFn()
 	s.CloseUnlock()
+}
 
-	s.Lock()
-	if s.stopped {
-		s.Unlock()
+func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes ...*rtapi.Envelope) {
+	s.close(msg, reason, true, envelopes...)
+}
+
+// close handles the underlying session Close logic with awareness if the connection is still usable.
+// If it is not there is no way to deliver final messages, so these will not be attempted.
+func (s *sessionWS) close(msg string, reason runtime.PresenceReason, connUsable bool, envelopes ...*rtapi.Envelope) {
+	s.cancelContext()
+
+	if !s.stopped.CompareAndSwap(false, true) {
 		return
 	}
-	s.stopped = true
-	s.Unlock()
 
 	if s.logger.Core().Enabled(zap.DebugLevel) {
 		s.logger.Info("Cleaning up closed client connection")
@@ -489,9 +613,20 @@ func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes .
 
 	// Clean up internals.
 	s.pingTimer.Stop()
+	s.pongTimer.Stop()
+
+	// Wait for any queued message write still in progress, which the write wait bounds. With the session stopped no
+	// further queued messages are written, so final messages are always the last ones the client receives.
+	s.writeMu.Lock()
+	// A connection that is aborted, or failed to read or write, can no longer deliver anything to the client.
+	deliverable := connUsable && s.abortCause() == nil
 
 	// Send final messages, if any are specified.
 	for _, envelope := range envelopes {
+		if !deliverable {
+			break
+		}
+
 		var payload []byte
 		var err error
 		switch s.format {
@@ -500,9 +635,7 @@ func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes .
 		case SessionFormatJson:
 			fallthrough
 		default:
-			if buf, err := s.protojsonMarshaler.Marshal(envelope); err == nil {
-				payload = buf
-			}
+			payload, err = s.protojsonMarshaler.Marshal(envelope)
 		}
 		if err != nil {
 			s.logger.Warn("Could not marshal envelope", zap.Error(err))
@@ -518,42 +651,20 @@ func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes .
 			}
 		}
 
-		s.Lock()
-		if err := s.conn.SetWriteDeadline(time.Now().Add(s.writeWaitDuration)); err != nil {
-			s.Unlock()
-			s.logger.Warn("Failed to set write deadline", zap.Error(err))
-			continue
-		}
-		if err := s.conn.WriteMessage(s.wsMessageType, payload); err != nil {
-			s.Unlock()
+		if err := s.writeFinal(payload); err != nil {
 			s.logger.Warn("Could not write message", zap.Error(err))
-			continue
-		}
-		s.Unlock()
-	}
-
-	if msg != "" {
-		if s.closeSentCAS.CompareAndSwap(0, 1) {
-			// Server initiated close, attempt to send a close control message.
-			reasonMsg := websocket.FormatCloseMessage(websocket.CloseNormalClosure, msg)
-			if err := s.conn.WriteControl(websocket.CloseMessage, reasonMsg, time.Now().Add(s.writeWaitDuration)); err != nil {
-				// This may not be possible if the socket was already fully closed by an error.
-				s.logger.Debug("Could not send close message", zap.Error(err))
-			} else {
-				t := time.NewTimer(s.closeAckWaitDuration)
-				defer t.Stop()
-				select {
-				case <-s.closeWaitCh:
-					s.logger.Debug("socket close ack received")
-				case <-t.C:
-					s.logger.Debug("socket close ack not received within 10 seconds")
-				}
-			}
+			deliverable = false
 		}
 	}
+	s.writeMu.Unlock()
 
-	// Close WebSocket.
-	if err := s.conn.Close(); err != nil {
+	if msg != "" && deliverable {
+		// Server initiated close, attempt the close handshake.
+		s.closeHandshake(msg)
+	}
+
+	// Close WebSocket. This only releases resources if the close handshake, the client, or an error already closed it.
+	if err := s.conn.CloseNow(); err != nil && !errors.Is(err, net.ErrClosed) {
 		s.logger.Debug("Could not close", zap.Error(err))
 	}
 
@@ -565,6 +676,37 @@ func (s *sessionWS) Close(msg string, reason runtime.PresenceReason, envelopes .
 
 	// Fire an event for session end.
 	if fn := s.runtime.EventSessionEnd(); fn != nil {
-		fn(s.ctx, s.userID.String(), s.username.Load(), s.headers, s.vars, s.expiry, s.id.String(), s.clientIP, s.clientPort, s.lang, time.Now().UTC().Unix(), msg)
+		fn(s.ctx, s.userID.String(), s.Username(), s.headers, s.vars, s.expiry, s.id.String(), s.clientIP, s.clientPort, s.lang, time.Now().UTC().Unix(), msg)
+	}
+}
+
+// writeFinal writes a message while the session is closing, once no queued message write can be in progress.
+func (s *sessionWS) writeFinal(payload []byte) error {
+	ctx, cancel := context.WithTimeout(context.Background(), s.writeWaitDuration)
+	defer cancel()
+	return s.conn.Write(ctx, s.wsMessageType, payload)
+}
+
+// closeHandshake sends a close message and waits for the client to acknowledge it. The WebSocket library applies its own
+// fixed timeouts to the handshake, waiting at most 5 seconds for the acknowledgement, so the connection is aborted
+// directly if the configured close ack wait elapses first.
+func (s *sessionWS) closeHandshake(msg string) {
+	ackWait := time.AfterFunc(s.closeAckWaitDuration, func() {
+		_ = s.netConn.Close()
+	})
+	err := s.conn.Close(websocket.StatusNormalClosure, msg)
+	if !ackWait.Stop() {
+		s.logger.Debug("socket close ack not received", zap.Duration("close_ack_wait", s.closeAckWaitDuration))
+		return
+	}
+
+	switch {
+	case err == nil, errors.Is(err, websocket.ErrCloseReasonTruncated):
+		s.logger.Debug("socket close ack received")
+	case errors.Is(err, net.ErrClosed):
+		// The connection was already closed, by the client or an earlier error.
+	default:
+		// This may not be possible if the socket was already fully closed by an error.
+		s.logger.Debug("Could not complete close handshake", zap.Error(err))
 	}
 }

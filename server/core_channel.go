@@ -515,8 +515,10 @@ func ChannelIdToStream(channelID string) (*ChannelIdToStreamResult, error) {
 		return nil, runtime.ErrChannelIDInvalid
 	}
 
-	components := strings.SplitN(channelID, ".", 4)
-	if len(components) != 4 {
+	mode, rest, ok1 := strings.Cut(channelID, ".")
+	subject, rest, ok2 := strings.Cut(rest, ".")
+	subcontext, label, ok3 := strings.Cut(rest, ".")
+	if !ok1 || !ok2 || !ok3 {
 		return nil, runtime.ErrChannelIDInvalid
 	}
 
@@ -525,47 +527,47 @@ func ChannelIdToStream(channelID string) (*ChannelIdToStreamResult, error) {
 	}
 
 	// Parse and assign mode.
-	switch components[0] {
+	switch mode {
 	case "2":
 		// StreamModeChannel.
 		// Expect no subject or subcontext.
-		if components[1] != "" || components[2] != "" {
+		if subject != "" || subcontext != "" {
 			return nil, runtime.ErrChannelIDInvalid
 		}
 		// Label.
-		if l := len(components[3]); l < 1 || l > 64 {
+		if l := len(label); l < 1 || l > 64 {
 			return nil, runtime.ErrChannelIDInvalid
 		}
-		stream.Label = components[3]
+		stream.Label = label
 	case "3":
 		// Expect no subcontext or label.
-		if components[2] != "" || components[3] != "" {
+		if subcontext != "" || label != "" {
 			return nil, runtime.ErrChannelIDInvalid
 		}
 		// Subject.
 		var err error
-		if components[1] != "" {
-			if stream.Subject, err = uuid.FromString(components[1]); err != nil {
+		if subject != "" {
+			if stream.Subject, err = uuid.FromString(subject); err != nil {
 				return nil, runtime.ErrChannelIDInvalid
 			}
 		}
 		// Mode.
 		stream.Mode = StreamModeGroup
 	case "4":
-		// Expect lo label.
-		if components[3] != "" {
+		// Expect no label.
+		if label != "" {
 			return nil, runtime.ErrChannelIDInvalid
 		}
 		// Subject.
 		var err error
-		if components[1] != "" {
-			if stream.Subject, err = uuid.FromString(components[1]); err != nil {
+		if subject != "" {
+			if stream.Subject, err = uuid.FromString(subject); err != nil {
 				return nil, runtime.ErrChannelIDInvalid
 			}
 		}
 		// Subcontext.
-		if components[2] != "" {
-			if stream.Subcontext, err = uuid.FromString(components[2]); err != nil {
+		if subcontext != "" {
+			if stream.Subcontext, err = uuid.FromString(subcontext); err != nil {
 				return nil, runtime.ErrChannelIDInvalid
 			}
 		}

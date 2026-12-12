@@ -99,21 +99,23 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 	var matchID uuid.UUID
 	var node string
 	var matchIDString string
-	allowEmpty := false
+	var allowEmpty bool
 
 	switch incoming.Id.(type) {
 	case *rtapi.MatchJoin_MatchId:
 		matchIDString = incoming.GetMatchId()
 		// Validate the match ID.
-		matchIDComponents := strings.SplitN(matchIDString, ".", 2)
-		if len(matchIDComponents) != 2 {
+		var matchIDStr string
+		var valid bool
+		matchIDStr, node, valid = strings.Cut(matchIDString, ".")
+		if !valid {
 			_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 				Code:    int32(rtapi.Error_BAD_INPUT),
 				Message: "Invalid match ID",
 			}}}, true)
 			return false, nil
 		}
-		matchID, err = uuid.FromString(matchIDComponents[0])
+		matchID, err = uuid.FromString(matchIDStr)
 		if err != nil {
 			_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 				Code:    int32(rtapi.Error_BAD_INPUT),
@@ -121,9 +123,8 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 			}}}, true)
 			return false, nil
 		}
-		node = matchIDComponents[1]
 	case *rtapi.MatchJoin_Token:
-		token, err := jwt.Parse(incoming.GetToken(), func(token *jwt.Token) (any, error) {
+		token, err := jwtParserWithRestrictions.Parse(incoming.GetToken(), func(token *jwt.Token) (any, error) {
 			if s, ok := token.Method.(*jwt.SigningMethodHMAC); !ok || s.Hash != crypto.SHA256 {
 				return nil, fmt.Errorf("Unexpected signing method: %v", token.Header["alg"])
 			}
@@ -144,17 +145,27 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 			}}}, true)
 			return false, nil
 		}
-		matchIDString = claims["mid"].(string)
-		// Validate the match ID.
-		matchIDComponents := strings.SplitN(matchIDString, ".", 2)
-		if len(matchIDComponents) != 2 {
+		// Session tokens are signed with the same key, but carry no match ID.
+		matchIDString, ok = claims["mid"].(string)
+		if !ok {
 			_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 				Code:    int32(rtapi.Error_BAD_INPUT),
 				Message: "Invalid match token",
 			}}}, true)
 			return false, nil
 		}
-		matchID, err = uuid.FromString(matchIDComponents[0])
+		// Validate the match ID.
+		var matchIDStr string
+		var valid bool
+		matchIDStr, node, valid = strings.Cut(matchIDString, ".")
+		if !valid {
+			_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
+				Code:    int32(rtapi.Error_BAD_INPUT),
+				Message: "Invalid match token",
+			}}}, true)
+			return false, nil
+		}
+		matchID, err = uuid.FromString(matchIDStr)
 		if err != nil {
 			_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 				Code:    int32(rtapi.Error_BAD_INPUT),
@@ -162,7 +173,6 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 			}}}, true)
 			return false, nil
 		}
-		node = matchIDComponents[1]
 		allowEmpty = true
 	case nil:
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
@@ -302,15 +312,15 @@ func (p *Pipeline) matchJoin(ctx context.Context, logger *zap.Logger, session Se
 
 func (p *Pipeline) matchLeave(ctx context.Context, logger *zap.Logger, session Session, envelope *rtapi.Envelope) (bool, *rtapi.Envelope) {
 	// Validate the match ID.
-	matchIDComponents := strings.SplitN(envelope.GetMatchLeave().MatchId, ".", 2)
-	if len(matchIDComponents) != 2 {
+	matchIDStr, node, valid := strings.Cut(envelope.GetMatchLeave().MatchId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid match ID",
 		}}}, true)
 		return false, nil
 	}
-	matchID, err := uuid.FromString(matchIDComponents[0])
+	matchID, err := uuid.FromString(matchIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -321,12 +331,12 @@ func (p *Pipeline) matchLeave(ctx context.Context, logger *zap.Logger, session S
 
 	// Decide if it's an authoritative or relayed match.
 	mode := StreamModeMatchRelayed
-	if matchIDComponents[1] != "" {
+	if node != "" {
 		mode = StreamModeMatchAuthoritative
 	}
 
 	// Check and drop the presence if possible, will always succeed.
-	stream := PresenceStream{Mode: mode, Subject: matchID, Label: matchIDComponents[1]}
+	stream := PresenceStream{Mode: mode, Subject: matchID, Label: node}
 
 	p.tracker.Untrack(session.ID(), stream, session.UserID())
 
@@ -340,15 +350,15 @@ func (p *Pipeline) matchDataSend(ctx context.Context, logger *zap.Logger, sessio
 	incoming := envelope.GetMatchDataSend()
 
 	// Validate the match ID.
-	matchIDComponents := strings.SplitN(incoming.MatchId, ".", 2)
-	if len(matchIDComponents) != 2 {
+	matchIDStr, node, valid := strings.Cut(incoming.MatchId, ".")
+	if !valid {
 		_ = session.Send(&rtapi.Envelope{Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
 			Message: "Invalid match ID",
 		}}}, true)
 		return false, nil
 	}
-	matchID, err := uuid.FromString(matchIDComponents[0])
+	matchID, err := uuid.FromString(matchIDStr)
 	if err != nil {
 		_ = session.Send(&rtapi.Envelope{Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
 			Code:    int32(rtapi.Error_BAD_INPUT),
@@ -358,13 +368,13 @@ func (p *Pipeline) matchDataSend(ctx context.Context, logger *zap.Logger, sessio
 	}
 
 	// If it's an authoritative match pass the data to the match handler.
-	if matchIDComponents[1] != "" {
-		if p.tracker.GetLocalBySessionIDStreamUserID(session.ID(), PresenceStream{Mode: StreamModeMatchAuthoritative, Subject: matchID, Label: matchIDComponents[1]}, session.UserID()) == nil {
+	if node != "" {
+		if p.tracker.GetLocalBySessionIDStreamUserID(session.ID(), PresenceStream{Mode: StreamModeMatchAuthoritative, Subject: matchID, Label: node}, session.UserID()) == nil {
 			// User is not part of the match.
 			return false, nil
 		}
 
-		p.matchRegistry.SendData(matchID, matchIDComponents[1], session.UserID(), session.ID(), session.Username(), p.node, incoming.OpCode, incoming.Data, incoming.Reliable, time.Now().UTC().UnixNano()/int64(time.Millisecond))
+		p.matchRegistry.SendData(matchID, node, session.UserID(), session.ID(), session.Username(), p.node, incoming.OpCode, incoming.Data, incoming.Reliable, time.Now().UTC().UnixMilli())
 		return true, nil
 	}
 

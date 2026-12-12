@@ -411,12 +411,6 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 			continue
 		}
 
-		err = indexReader.Close()
-		if err != nil {
-			m.logger.Error("error closing index reader", zap.Error(err))
-			continue
-		}
-
 		hitIndexes := make([]*MatchmakerIndex, 0, len(blugeMatches.Hits))
 		for _, hit := range blugeMatches.Hits {
 			if hit.ID == ticket {
@@ -557,6 +551,11 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 			matchedEntry = append(matchedEntry, index.Entries...)
 
 			matchedEntries = append(matchedEntries, matchedEntry)
+		}
+
+		// Mutual match validation above searches with the reader, so it is only closed once this ticket is processed.
+		if err = indexReader.Close(); err != nil {
+			m.logger.Error("error closing index reader", zap.Error(err))
 		}
 	}
 

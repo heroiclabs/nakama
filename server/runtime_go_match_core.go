@@ -50,10 +50,11 @@ type RuntimeGoMatchCore struct {
 	stream     PresenceStream
 	label      *atomic.String
 
-	runtimeLogger runtime.Logger
-	db            *sql.DB
-	nk            runtime.NakamaModule
-	ctx           context.Context
+	runtimeLogger   runtime.Logger
+	db              *sql.DB
+	nk              runtime.NakamaModule
+	ctx             context.Context
+	ctxWithoutLabel context.Context
 
 	ctxCancelFn context.CancelFunc
 }
@@ -117,7 +118,8 @@ func (r *RuntimeGoMatchCore) MatchInit(presenceList *MatchPresenceList, deferMes
 	r.label.Store(label)
 
 	r.ctx = context.WithValue(r.ctx, runtime.RUNTIME_CTX_MATCH_TICK_RATE, tickRate) //nolint:staticcheck
-	r.ctx = context.WithValue(r.ctx, runtime.RUNTIME_CTX_MATCH_LABEL, label)        //nolint:staticcheck
+	r.ctxWithoutLabel = r.ctx
+	r.ctx = context.WithValue(r.ctxWithoutLabel, runtime.RUNTIME_CTX_MATCH_LABEL, label) //nolint:staticcheck
 
 	r.deferMessageFn = deferMessageFn
 	r.presenceList = presenceList
@@ -392,6 +394,6 @@ func (r *RuntimeGoMatchCore) MatchLabelUpdate(label string) error {
 	r.label.Store(label)
 
 	// This must be executed from inside a match call so safe to update here.
-	r.ctx = context.WithValue(r.ctx, runtime.RUNTIME_CTX_MATCH_LABEL, label) //nolint:staticcheck
+	r.ctx = context.WithValue(r.ctxWithoutLabel, runtime.RUNTIME_CTX_MATCH_LABEL, label) //nolint:staticcheck
 	return nil
 }
