@@ -1023,22 +1023,10 @@ func TestLocalStorageIndex_ListStableCursor(t *testing.T) {
 	ctx := context.Background()
 	u := uuid.Must(uuid.NewV4()).String()
 
-	// Cursor shape before After was added.
-	oldCursorBuf := new(bytes.Buffer)
-	if err := gob.NewEncoder(oldCursorBuf).Encode(struct {
-		Query  string
-		Offset int
-		Limit  int
-		Order  []string
-	}{Query: "*", Offset: 2, Limit: 2}); err != nil {
-		t.Fatal(err)
-	}
-
 	tests := []struct {
 		name      string
 		query     string
 		order     []string
-		cursor    string
 		deleteKey string
 		writeKey  string
 		writeN    int
@@ -1050,7 +1038,6 @@ func TestLocalStorageIndex_ListStableCursor(t *testing.T) {
 		{name: "update seen explicit order", query: "*", order: []string{"value.n"}, writeKey: "k0", expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
 		{name: "add ahead explicit order", query: "*", order: []string{"value.n"}, writeKey: "ka", writeN: -1, expected: []string{"k0", "k1", "k2", "k3", "k4", "k5"}},
 		{name: "score boundary", query: "value.n:0 value.g:1", deleteKey: "k1", expected: []string{"k1", "k3", "k5", "k0", "k2", "k4"}},
-		{name: "old offset cursor", query: "*", cursor: base64.RawURLEncoding.EncodeToString(oldCursorBuf.Bytes()), expected: []string{"k2", "k3", "k4", "k5"}},
 	}
 
 	for _, tc := range tests {
@@ -1066,7 +1053,7 @@ func TestLocalStorageIndex_ListStableCursor(t *testing.T) {
 			si.Write(ctx, objects)
 
 			keys := make([]string, 0, len(tc.expected))
-			cursor := tc.cursor
+			cursor := ""
 			for page := 0; page < 10; page++ {
 				list, next, err := si.List(ctx, uuid.Nil, "idx", tc.query, 2, tc.order, cursor)
 				if err != nil {
@@ -1090,4 +1077,25 @@ func TestLocalStorageIndex_ListStableCursor(t *testing.T) {
 			assert.Equal(t, tc.expected, keys)
 		})
 	}
+
+	t.Run("legacy offset cursor rejected", func(t *testing.T) {
+		si, _ := NewLocalStorageIndex(logger, nil, &StorageConfig{}, metrics)
+		if err := si.CreateIndex(ctx, "idx", "c", "", []string{"n"}, []string{"n"}, 100, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Cursor shape issued before search-after cursors.
+		oldCursorBuf := new(bytes.Buffer)
+		if err := gob.NewEncoder(oldCursorBuf).Encode(struct {
+			Query  string
+			Offset int
+			Limit  int
+			Order  []string
+		}{Query: "*", Offset: 2, Limit: 2}); err != nil {
+			t.Fatal(err)
+		}
+
+		_, _, err := si.List(ctx, uuid.Nil, "idx", "*", 2, nil, base64.RawURLEncoding.EncodeToString(oldCursorBuf.Bytes()))
+		assert.ErrorIs(t, err, ErrBadInput)
+	})
 }

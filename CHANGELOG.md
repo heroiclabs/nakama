@@ -55,7 +55,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Preserve sender username in JavaScript/TypeScript authoritative match dispatcher broadcasts.
 - Fix potential error when party list operation inputs and cursor do not match.
 - Fix matchmaker session conflict flag usage across combinations being considered for matching.
-- Storage index list cursors now give stable pagination when entries change between pages.
+- Storage index list cursors now give stable pagination when entries change between pages. Cursors issued by previous versions are rejected and listing must restart from the first page.
 - Slow socket writes to a client no longer delay processing of messages received from that client.
 - Fix a race where a server-initiated socket close could drop its close reason and final notifications, such as ban or single socket notices.
 - Server-initiated socket closes triggered while processing a client message no longer always wait the full close ack timeout.
