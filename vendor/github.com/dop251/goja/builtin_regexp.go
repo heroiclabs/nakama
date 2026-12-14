@@ -743,8 +743,7 @@ func (r *Runtime) getGlobalRegexpMatches(rxObj *Object, s String, fullUnicode bo
 }
 
 func (r *Runtime) regexpproto_stdMatcherGeneric(rxObj *Object, s String) Value {
-	rx := rxObj.self
-	flags := nilSafe(rx.getStr("flags", nil)).String()
+	flags := nilSafe(rxObj.self.getStr("flags", nil)).String()
 	global := strings.ContainsRune(flags, 'g')
 	if global {
 		a := r.getGlobalRegexpMatches(rxObj, s, strings.ContainsRune(flags, 'u'))
@@ -754,7 +753,7 @@ func (r *Runtime) regexpproto_stdMatcherGeneric(rxObj *Object, s String) Value {
 		ar := make([]Value, 0, len(a))
 		for _, result := range a {
 			obj := r.toObject(result)
-			matchStr := nilSafe(obj.self.getIdx(valueInt(0), nil)).ToString()
+			matchStr := toStringValue(nilSafe(obj.self.getIdx(valueInt(0), nil)))
 			ar = append(ar, matchStr)
 		}
 		return r.newArrayValues(ar)
@@ -804,16 +803,15 @@ func (r *Runtime) regexpproto_stdMatcher(call FunctionCall) Value {
 }
 
 func (r *Runtime) regexpproto_stdSearchGeneric(rxObj *Object, arg String) Value {
-	rx := rxObj.self
-	previousLastIndex := nilSafe(rx.getStr("lastIndex", nil))
+	previousLastIndex := nilSafe(rxObj.self.getStr("lastIndex", nil))
 	zero := intToValue(0)
 	if !previousLastIndex.SameAs(zero) {
-		rx.setOwnStr("lastIndex", zero, true)
+		rxObj.self.setOwnStr("lastIndex", zero, true)
 	}
 	result := regExpExec(rxObj, arg)
-	currentLastIndex := nilSafe(rx.getStr("lastIndex", nil))
+	currentLastIndex := nilSafe(rxObj.self.getStr("lastIndex", nil))
 	if !currentLastIndex.SameAs(previousLastIndex) {
-		rx.setOwnStr("lastIndex", previousLastIndex, true)
+		rxObj.self.setOwnStr("lastIndex", previousLastIndex, true)
 	}
 
 	if result == _null {
@@ -1146,7 +1144,7 @@ func (r *Runtime) regexpproto_stdReplacerGeneric(rxObj *Object, s, replaceStr St
 		for n := int64(1); n <= nCaptures; n++ {
 			capN := nilSafe(obj.self.getIdx(valueInt(n), nil))
 			if capN != _undefined {
-				capN = capN.ToString()
+				capN = toStringValue(capN)
 			}
 			captures = append(captures, capN)
 		}
@@ -1289,7 +1287,11 @@ func (r *Runtime) regexpproto_stdReplacer(call FunctionCall) Value {
 	} else {
 		index = rx.getLastIndex()
 	}
-	found := rx.pattern.findAllSubmatchIndex(s, toIntStrict(index), find, rx.pattern.sticky)
+	var found []regexpResult
+	// A lastIndex past the end matches nothing (RegExpBuiltinExec), as in execRegexp.
+	if index <= int64(s.Length()) {
+		found = rx.pattern.findAllSubmatchIndex(s, toIntStrict(index), find, rx.pattern.sticky)
+	}
 	if rx.pattern.global || rx.pattern.sticky {
 		var newLastIndex int64
 		if !rx.pattern.global && len(found) > 0 {

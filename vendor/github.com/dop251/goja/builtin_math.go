@@ -73,6 +73,10 @@ func (r *Runtime) math_floor(call FunctionCall) Value {
 	return floatToValue(math.Floor(call.Argument(0).ToFloat()))
 }
 
+func (r *Runtime) math_f16round(call FunctionCall) Value {
+	return floatToValue(Float16ToFloat64(Float64ToFloat16(call.Argument(0).ToFloat())))
+}
+
 func (r *Runtime) math_fround(call FunctionCall) Value {
 	return floatToValue(float64(float32(call.Argument(0).ToFloat())))
 }
@@ -82,7 +86,7 @@ func (r *Runtime) math_hypot(call FunctionCall) Value {
 	var hasNaN bool
 	absValues := make([]float64, 0, len(call.Arguments))
 	for _, v := range call.Arguments {
-		arg := nilSafe(v).ToFloat()
+		arg := v.ToFloat()
 		if math.IsNaN(arg) {
 			hasNaN = true
 		} else {
@@ -142,7 +146,7 @@ func (r *Runtime) math_max(call FunctionCall) Value {
 	result := math.Inf(-1)
 	args := call.Arguments
 	for i, arg := range args {
-		n := nilSafe(arg).ToFloat()
+		n := arg.ToFloat()
 		if math.IsNaN(n) {
 			args = args[i+1:]
 			goto NaNLoop
@@ -155,7 +159,7 @@ func (r *Runtime) math_max(call FunctionCall) Value {
 NaNLoop:
 	// All arguments still need to be coerced to number according to the specs.
 	for _, arg := range args {
-		nilSafe(arg).ToFloat()
+		arg.ToFloat()
 	}
 	return _NaN
 }
@@ -164,7 +168,7 @@ func (r *Runtime) math_min(call FunctionCall) Value {
 	result := math.Inf(1)
 	args := call.Arguments
 	for i, arg := range args {
-		n := nilSafe(arg).ToFloat()
+		n := arg.ToFloat()
 		if math.IsNaN(n) {
 			args = args[i+1:]
 			goto NaNLoop
@@ -177,7 +181,7 @@ func (r *Runtime) math_min(call FunctionCall) Value {
 NaNLoop:
 	// All arguments still need to be coerced to number according to the specs.
 	for _, arg := range args {
-		nilSafe(arg).ToFloat()
+		arg.ToFloat()
 	}
 	return _NaN
 }
@@ -492,6 +496,7 @@ func createMathTemplate() *objectTemplate {
 	t.putStr("exp", func(r *Runtime) Value { return r.methodProp(r.math_exp, "exp", 1) })
 	t.putStr("expm1", func(r *Runtime) Value { return r.methodProp(r.math_expm1, "expm1", 1) })
 	t.putStr("floor", func(r *Runtime) Value { return r.methodProp(r.math_floor, "floor", 1) })
+	t.putStr("f16round", func(r *Runtime) Value { return r.methodProp(r.math_f16round, "f16round", 1) })
 	t.putStr("fround", func(r *Runtime) Value { return r.methodProp(r.math_fround, "fround", 1) })
 	t.putStr("hypot", func(r *Runtime) Value { return r.methodProp(r.math_hypot, "hypot", 2) })
 	t.putStr("imul", func(r *Runtime) Value { return r.methodProp(r.math_imul, "imul", 2) })

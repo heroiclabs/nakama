@@ -150,9 +150,98 @@ func (r *stashRef) refname() unistring.String {
 	return r.n
 }
 
+type stackRef struct {
+	vm     *vm
+	n      unistring.String
+	offset int
+}
+
+func (r *stackRef) get() Value {
+	return nilSafe(r.vm.stack[r.vm.sb+r.offset])
+}
+
+func (r *stackRef) set(v Value) {
+	r.vm.stack[r.vm.sb+r.offset] = v
+}
+
+func (r *stackRef) init(v Value) {
+	r.set(v)
+}
+
+func (r *stackRef) refname() unistring.String {
+	return r.n
+}
+
+type stackRefLex struct {
+	stackRef
+}
+
+func (r *stackRefLex) get() Value {
+	v := r.vm.stack[r.vm.sb+r.offset]
+	if v == nil {
+		panic(errAccessBeforeInit)
+	}
+	return v
+}
+
+func (r *stackRefLex) set(v Value) {
+	p := &r.vm.stack[r.vm.sb+r.offset]
+	if *p == nil {
+		panic(errAccessBeforeInit)
+	}
+	*p = v
+}
+
+func (r *stackRefLex) init(v Value) {
+	r.vm.stack[r.vm.sb+r.offset] = v
+}
+
+type stackRefConst struct {
+	stackRefLex
+	strictConst bool
+}
+
+func (r *stackRefConst) set(v Value) {
+	if r.strictConst {
+		panic(errAssignToConst)
+	}
+}
+
 type thisRef struct {
 	v   *[]Value
 	idx int
+}
+
+// thisStackRef refers to the 'this' value at the base of the current stack frame. It is resolved through vm.sb rather
+// than an absolute stack index, so that the reference remains valid if the frame is moved when the vm is suspended and
+// resumed.
+type thisStackRef struct {
+	vm *vm
+}
+
+func (r *thisStackRef) get() Value {
+	v := r.vm.stack[r.vm.sb]
+	if v == nil {
+		panic(referenceError("Must call super constructor in derived class before accessing 'this'"))
+	}
+
+	return v
+}
+
+func (r *thisStackRef) set(v Value) {
+	ptr := &r.vm.stack[r.vm.sb]
+	if *ptr != nil {
+		panic(referenceError("Super constructor may only be called once"))
+	}
+	*ptr = v
+}
+
+func (r *thisStackRef) init(v Value) {
+	r.set(v)
+}
+
+func (r *thisStackRef) refname() unistring.String {
+	return thisBindingName
 }
 
 func (r *thisRef) get() Value {
@@ -440,8 +529,8 @@ type instruction interface {
 }
 
 func intToValue(i int64) Value {
-	if idx := 256 + i; idx >= 0 && idx < 256 {
-		return intCache[idx]
+	if i >= intCacheMin && i < intCacheMax {
+		return intCache[i-intCacheMin]
 	}
 	if i >= -maxInt && i <= maxInt {
 		return valueInt(i)
@@ -475,14 +564,12 @@ func floatToValue(f float64) (result Value) {
 
 func toNumeric(value Value) Value {
 	switch v := value.(type) {
-	case valueInt, *valueBigInt:
+	case valueInt, *valueBigInt, valueFloat:
 		return v
-	case valueFloat:
-		return floatToValue(float64(v))
 	case *Object:
 		primValue := v.toPrimitiveNumber()
-		if bigint, ok := primValue.(*valueBigInt); ok {
-			return bigint
+		if _, ok := primValue.(*valueBigInt); ok {
+			return primValue
 		}
 		return primValue.ToNumber()
 	}
@@ -666,6 +753,12 @@ func (vm *vm) init() {
 }
 
 func (vm *vm) halted() bool {
+	if vm.prg == nil {
+		// A nil program means there is no JS program to execute. This is used
+		// during native calls, after a generator has returned, and after the
+		// top-level program has finished.
+		return true
+	}
 	pc := vm.pc
 	return pc < 0 || pc >= len(vm.prg.code)
 }
@@ -1650,7 +1743,7 @@ func (_neg) exec(vm *vm) {
 			result = -n
 		}
 	default:
-		f := operand.ToFloat()
+		f := n.ToFloat()
 		if !math.IsNaN(f) {
 			f = -f
 		}
@@ -1666,7 +1759,7 @@ type _plus struct{}
 var plus _plus
 
 func (_plus) exec(vm *vm) {
-	vm.stack[vm.sp-1] = vm.stack[vm.sp-1].ToNumber()
+	vm.stack[vm.sp-1] = toNumberValue(vm.stack[vm.sp-1])
 	vm.pc++
 }
 
@@ -1992,40 +2085,6 @@ func (_setElem) exec(vm *vm) {
 
 	vm.sp -= 2
 	vm.stack[vm.sp-1] = val
-	vm.pc++
-}
-
-type _setElem1 struct{}
-
-var setElem1 _setElem1
-
-func (_setElem1) exec(vm *vm) {
-	obj := vm.stack[vm.sp-3].ToObject(vm.r)
-	propName := vm.stack[vm.sp-2]
-	val := vm.stack[vm.sp-1]
-
-	obj.setOwn(propName, val, true)
-
-	vm.sp -= 2
-	vm.pc++
-}
-
-type _setElem1Named struct{}
-
-var setElem1Named _setElem1Named
-
-func (_setElem1Named) exec(vm *vm) {
-	receiver := vm.stack[vm.sp-3]
-	base := receiver.ToObject(vm.r)
-	propName := vm.stack[vm.sp-2]
-	val := vm.stack[vm.sp-1]
-	vm.r.toObject(val).self.defineOwnPropertyStr("name", PropertyDescriptor{
-		Value:        funcName("", propName),
-		Configurable: FLAG_TRUE,
-	}, true)
-	base.set(propName, val, receiver, true)
-
-	vm.sp -= 2
 	vm.pc++
 }
 
@@ -2452,6 +2511,29 @@ func (defineProp) exec(vm *vm) {
 	vm.pc++
 }
 
+type _definePropNamed struct{}
+
+var definePropNamed _definePropNamed
+
+func (_definePropNamed) exec(vm *vm) {
+	obj := vm.r.toObject(vm.stack[vm.sp-3])
+	propName := vm.stack[vm.sp-2]
+	val := vm.stack[vm.sp-1]
+	vm.r.toObject(val).self.defineOwnPropertyStr("name", PropertyDescriptor{
+		Value:        funcName("", propName),
+		Configurable: FLAG_TRUE,
+	}, true)
+	obj.defineOwnProperty(propName, PropertyDescriptor{
+		Value:        val,
+		Writable:     FLAG_TRUE,
+		Configurable: FLAG_TRUE,
+		Enumerable:   FLAG_TRUE,
+	}, true)
+
+	vm.sp -= 2
+	vm.pc++
+}
+
 type defineMethodKeyed struct {
 	key        unistring.String
 	enumerable bool
@@ -2591,7 +2673,7 @@ type getProp unistring.String
 
 func (g getProp) exec(vm *vm) {
 	v := vm.stack[vm.sp-1]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", g))
 		return
@@ -2606,7 +2688,7 @@ type getPropRecv unistring.String
 func (g getPropRecv) exec(vm *vm) {
 	recv := vm.stack[vm.sp-2]
 	v := vm.stack[vm.sp-1]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", g))
 		return
@@ -2621,7 +2703,7 @@ type getPropRecvCallee unistring.String
 func (g getPropRecvCallee) exec(vm *vm) {
 	recv := vm.stack[vm.sp-2]
 	v := vm.stack[vm.sp-1]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", g))
 		return
@@ -2641,7 +2723,7 @@ type getPropCallee unistring.String
 
 func (g getPropCallee) exec(vm *vm) {
 	v := vm.stack[vm.sp-1]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	n := unistring.String(g)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined or null", n))
@@ -2662,7 +2744,7 @@ var getElem _getElem
 
 func (_getElem) exec(vm *vm) {
 	v := vm.stack[vm.sp-2]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", vm.stack[vm.sp-1]))
 		return
@@ -2682,7 +2764,7 @@ var getElemRecv _getElemRecv
 func (_getElemRecv) exec(vm *vm) {
 	recv := vm.stack[vm.sp-3]
 	v := vm.stack[vm.sp-1]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", vm.stack[vm.sp-2]))
 		return
@@ -2695,13 +2777,54 @@ func (_getElemRecv) exec(vm *vm) {
 	vm.pc++
 }
 
+// getElemKeepKey is used for compound assignments and updates (base[key] += v, base[key]++).
+// Stack: base, key -> base, propertyKey, value.
+// The key is converted with ToPropertyKey once and the result replaces it on the stack, so that
+// the following setElem uses the same property key without converting the original value again.
+type _getElemKeepKey struct{}
+
+var getElemKeepKey _getElemKeepKey
+
+func (_getElemKeepKey) exec(vm *vm) {
+	v := vm.stack[vm.sp-2]
+	obj := vm.r.baseObject(v)
+	if obj == nil {
+		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", vm.stack[vm.sp-1]))
+		return
+	}
+	propName := toPropertyKey(vm.stack[vm.sp-1])
+	vm.stack[vm.sp-1] = propName
+	vm.push(nilSafe(obj.get(propName, v)))
+	vm.pc++
+}
+
+// getElemRecvKeepKey is the super[key] counterpart of getElemKeepKey.
+// Stack: this, key, superBase -> this, propertyKey, superBase, value.
+type _getElemRecvKeepKey struct{}
+
+var getElemRecvKeepKey _getElemRecvKeepKey
+
+func (_getElemRecvKeepKey) exec(vm *vm) {
+	recv := vm.stack[vm.sp-3]
+	v := vm.stack[vm.sp-1]
+	obj := vm.r.baseObject(v)
+	if obj == nil {
+		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", vm.stack[vm.sp-2]))
+		return
+	}
+	propName := toPropertyKey(vm.stack[vm.sp-2])
+	vm.stack[vm.sp-2] = propName
+	vm.push(nilSafe(obj.get(propName, recv)))
+	vm.pc++
+}
+
 type _getKey struct{}
 
 var getKey _getKey
 
 func (_getKey) exec(vm *vm) {
 	v := vm.stack[vm.sp-2]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	propName := vm.stack[vm.sp-1]
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", propName.String()))
@@ -2720,7 +2843,7 @@ var getElemCallee _getElemCallee
 
 func (_getElemCallee) exec(vm *vm) {
 	v := vm.stack[vm.sp-2]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", vm.stack[vm.sp-1]))
 		return
@@ -2743,7 +2866,7 @@ var getElemRecvCallee _getElemRecvCallee
 func (_getElemRecvCallee) exec(vm *vm) {
 	recv := vm.stack[vm.sp-3]
 	v := vm.stack[vm.sp-2]
-	obj := v.baseObject(vm.r)
+	obj := vm.r.baseObject(v)
 	if obj == nil {
 		vm.throw(vm.r.NewTypeError("Cannot read property '%s' of undefined", vm.stack[vm.sp-1]))
 		return
@@ -2818,6 +2941,7 @@ func (_pushArrayItem) exec(vm *vm) {
 	arr := vm.stack[vm.sp-2].(*Object).self.(*arrayObject)
 	if arr.length < math.MaxUint32 {
 		arr.length++
+		arr.lenValue = nil
 	} else {
 		vm.throw(vm.r.newError(vm.r.getRangeError(), "Invalid array length"))
 		return
@@ -2840,6 +2964,7 @@ func (_pushArraySpread) exec(vm *vm) {
 	vm.r.getIterator(vm.stack[vm.sp-1], nil).iterate(func(val Value) {
 		if arr.length < math.MaxUint32 {
 			arr.length++
+			arr.lenValue = nil
 		} else {
 			vm.throw(vm.r.newError(vm.r.getRangeError(), "Invalid array length"))
 			return
@@ -3375,6 +3500,39 @@ func newStashRef(typ varType, name unistring.String, v *[]Value, idx int) ref {
 	panic("unsupported var type")
 }
 
+// newStackRef creates a reference for a value on the stack. Offset is relative to sb, so that the reference remains
+// valid when vm is suspended and resumed.
+func (vm *vm) newStackRef(typ varType, name unistring.String, offset int) ref {
+	switch typ {
+	case varTypeVar:
+		return &stackRef{
+			n:      name,
+			vm:     vm,
+			offset: offset,
+		}
+	case varTypeLet:
+		return &stackRefLex{
+			stackRef: stackRef{
+				n:      name,
+				vm:     vm,
+				offset: offset,
+			},
+		}
+	case varTypeConst, varTypeStrictConst:
+		return &stackRefConst{
+			stackRefLex: stackRefLex{
+				stackRef: stackRef{
+					n:      name,
+					vm:     vm,
+					offset: offset,
+				},
+			},
+			strictConst: typ == varTypeStrictConst,
+		}
+	}
+	panic("unsupported var type")
+}
+
 func (r *resolveMixed) exec(vm *vm) {
 	level := int(r.idx >> 24)
 	idx := r.idx & 0x00FFFFFF
@@ -3427,12 +3585,12 @@ func (r *resolveMixedStack) exec(vm *vm) {
 	}
 
 	if r.idx > 0 {
-		idx = vm.sb + vm.args + r.idx
+		idx = vm.args + r.idx
 	} else {
-		idx = vm.sb - r.idx
+		idx = -r.idx
 	}
 
-	ref = newStashRef(r.typ, r.name, (*[]Value)(&vm.stack), idx)
+	ref = vm.newStackRef(r.typ, r.name, idx)
 
 end:
 	vm.refStack = append(vm.refStack, ref)
@@ -3451,7 +3609,7 @@ func (r *resolveMixedStack1) exec(vm *vm) {
 		stash = stash.outer
 	}
 
-	ref = newStashRef(r.typ, r.name, (*[]Value)(&vm.stack), vm.sb+r.idx)
+	ref = vm.newStackRef(r.typ, r.name, r.idx)
 
 end:
 	vm.refStack = append(vm.refStack, ref)
@@ -3855,7 +4013,9 @@ func (e *enterFunc) exec(vm *vm) {
 	ea := 0
 	if e.argsToStash {
 		offset := vm.args - int(e.numArgs)
-		copy(stash.values, vm.stack[sp-vm.args:sp])
+		// only the declared arguments: the stash values after them are the
+		// variables of the function, which the extra arguments would set
+		copy(stash.values[:e.numArgs], vm.stack[sp-vm.args:sp])
 		if offset > 0 {
 			vm.stash.extraArgs = make([]Value, offset)
 			copy(stash.extraArgs, vm.stack[sp-offset:])
@@ -5503,11 +5663,11 @@ func (c *getTaggedTmplObject) exec(vm *vm) {
 	raw := vm.r.newArrayObject()
 	setArrayValues(raw, c.raw)
 
-	cooked.propValueCount = len(c.cooked)
-	cooked.lengthProp.writable = false
+	cooked.propValueCount = uint32(len(c.cooked))
+	cooked.lenWritable = false
 
-	raw.propValueCount = len(c.raw)
-	raw.lengthProp.writable = false
+	raw.propValueCount = uint32(len(c.raw))
+	raw.lenWritable = false
 
 	raw.preventExtensions(true)
 	raw.val.self = &taggedTemplateArray{
@@ -5726,7 +5886,7 @@ func (t throwConst) exec(vm *vm) {
 type resolveThisStack struct{}
 
 func (r resolveThisStack) exec(vm *vm) {
-	vm.refStack = append(vm.refStack, &thisRef{v: (*[]Value)(&vm.stack), idx: vm.sb})
+	vm.refStack = append(vm.refStack, &thisStackRef{vm: vm})
 	vm.pc++
 }
 

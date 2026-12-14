@@ -28,6 +28,9 @@ func Transport(parent http.RoundTripper, opts ...transportOption) http.RoundTrip
 	if g.withZstd {
 		ae = append(ae, "zstd")
 	}
+	if g.brotliDecoder != nil {
+		ae = append(ae, "br")
+	}
 	if g.withGzip {
 		ae = append(ae, "gzip")
 	}
@@ -53,10 +56,47 @@ func TransportEnableGzip(b bool) transportOption {
 	}
 }
 
+// TransportZstdDecoderOptions sets options for the decoders of zstd
+// responses. They are applied after the defaults, which limit the window to
+// 8 MiB, so zstd.WithDecoderMaxWindow can raise it.
+// WithDecoderConcurrency(1) is forced.
+func TransportZstdDecoderOptions(opts ...zstd.DOption) transportOption {
+	var pool *sync.Pool
+	if len(opts) > 0 {
+		opts = append([]zstd.DOption{zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(zstdMaxWindow)}, opts...)
+		opts = append(opts, zstd.WithDecoderConcurrency(1))
+		pool = &sync.Pool{New: func() any {
+			z, err := zstd.NewReader(nil, opts...)
+			if err != nil {
+				panic(err)
+			}
+			return z
+		}}
+		// Panic on invalid options here, not on the first response.
+		pool.Put(pool.Get())
+	}
+	return func(c *gzRoundtripper) {
+		c.zstdPool = pool
+	}
+}
+
+// TransportBrotliDecoder sends brotli ("br") as a compression option to the
+// server and decodes brotli responses with newReader. Disabled by default,
+// since this package has no brotli decoder of its own.
+// newReader must return a decoder reading r. Its Close releases the decoder
+// and must not close r; it is not called during a Read.
+// If newReader returns an error, the returned reader is not used.
+func TransportBrotliDecoder(newReader func(r io.Reader) (io.ReadCloser, error)) transportOption {
+	return func(c *gzRoundtripper) {
+		c.brotliDecoder = newReader
+	}
+}
+
 // TransportCustomEval will send the header of a response to a custom function.
 // If the function returns false, the response will be returned as-is,
 // Otherwise it will be decompressed based on Content-Encoding field, regardless
-// of whether the transport added the encoding.
+// of whether the transport added the encoding, unless the response body is
+// writable (such as a 101 Switching Protocols upgrade).
 func TransportCustomEval(fn func(header http.Header) bool) transportOption {
 	return func(c *gzRoundtripper) {
 		c.customEval = fn
@@ -79,6 +119,8 @@ type gzRoundtripper struct {
 	withZstd, withGzip bool
 	alwaysDecomp       bool
 	customEval         func(header http.Header) bool
+	zstdPool           *sync.Pool // nil uses zstdReaderPool
+	brotliDecoder      func(io.Reader) (io.ReadCloser, error)
 }
 
 func (g *gzRoundtripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -118,6 +160,11 @@ func (g *gzRoundtripper) RoundTrip(req *http.Request) (*http.Response, error) {
 			return resp, nil
 		}
 	}
+	// Do not wrap writable bodies (such as 101 Switching Protocols or
+	// tunnels), since the decoders only implement io.ReadCloser.
+	if _, ok := resp.Body.(io.Writer); ok {
+		return resp, nil
+	}
 	// Decompress
 	if (decompress || g.withGzip) && asciiEqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
 		resp.Body = &gzipReader{body: resp.Body}
@@ -127,7 +174,14 @@ func (g *gzRoundtripper) RoundTrip(req *http.Request) (*http.Response, error) {
 		resp.Uncompressed = true
 	}
 	if (decompress || g.withZstd) && asciiEqualFold(resp.Header.Get("Content-Encoding"), "zstd") {
-		resp.Body = &zstdReader{body: resp.Body}
+		resp.Body = &zstdReader{body: resp.Body, pool: g.zstdPool}
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+		resp.ContentLength = -1
+		resp.Uncompressed = true
+	}
+	if g.brotliDecoder != nil && asciiEqualFold(resp.Header.Get("Content-Encoding"), "br") {
+		resp.Body = &brotliReader{body: resp.Body, newReader: g.brotliDecoder}
 		resp.Header.Del("Content-Encoding")
 		resp.Header.Del("Content-Length")
 		resp.ContentLength = -1
@@ -169,10 +223,10 @@ func (g *readGuard) close() bool {
 
 var gzReaderPool sync.Pool
 
-// gzipReader wraps a response body so it can lazily
+// gzipReader wraps a request or response body so it can lazily
 // call gzip.NewReader on the first call to Read
 type gzipReader struct {
-	body  io.ReadCloser // underlying HTTP/1 response body framing
+	body  io.ReadCloser // underlying HTTP/1 body framing
 	zr    *gzip.Reader  // lazily-initialized gzip reader
 	zerr  error         // any error from gzip.NewReader; sticky
 	guard readGuard     // lets Close run during a Read
@@ -211,8 +265,17 @@ func (gz *gzipReader) Close() error {
 	return gz.body.Close()
 }
 
+// closeDecoder is Close without closing the body.
+func (gz *gzipReader) closeDecoder() {
+	if gz.guard.close() {
+		gz.release()
+	}
+}
+
 func (gz *gzipReader) release() {
 	if gz.zr != nil {
+		// Don't keep the body reachable from the pool.
+		gz.zr.Reset(nil)
 		gzReaderPool.Put(gz.zr)
 		gz.zr = nil
 	}
@@ -240,15 +303,26 @@ func lower(b byte) byte {
 	return b
 }
 
-// zstdReaderPool pools zstd decoders.
-var zstdReaderPool sync.Pool
+// zstdMaxWindow is the window size limit RFC 9659 sets for the zstd
+// content coding. Chrome enforces the same limit.
+const zstdMaxWindow = 8 << 20
 
-// zstdReader wraps a response body so it can lazily
-// call zstd.NewReader on the first call to Read
+// zstdReaderPool pools zstd decoders.
+var zstdReaderPool = sync.Pool{New: func() any {
+	z, err := zstd.NewReader(nil, zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(zstdMaxWindow), zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		panic(err)
+	}
+	return z
+}}
+
+// zstdReader wraps a request or response body so it can lazily
+// get a pooled zstd decoder on the first call to Read
 type zstdReader struct {
-	body  io.ReadCloser // underlying HTTP/1 response body framing
+	body  io.ReadCloser // underlying HTTP/1 body framing
 	zr    *zstd.Decoder // lazily-initialized zstd reader
-	zerr  error         // any error from zstd.NewReader; sticky
+	zerr  error         // any error from the decoder; sticky
+	pool  *sync.Pool    // nil uses zstdReaderPool
 	guard readGuard     // lets Close run during a Read
 }
 
@@ -265,13 +339,11 @@ func (zr *zstdReader) Read(p []byte) (n int, err error) {
 		return 0, zr.zerr
 	}
 	if zr.zr == nil {
-		reader, ok := zstdReaderPool.Get().(*zstd.Decoder)
-		if ok {
-			zr.zerr = reader.Reset(zr.body)
-			zr.zr = reader
-		} else {
-			zr.zr, zr.zerr = zstd.NewReader(zr.body, zstd.WithDecoderLowmem(true), zstd.WithDecoderMaxWindow(32<<20), zstd.WithDecoderConcurrency(1))
+		if zr.pool == nil {
+			zr.pool = &zstdReaderPool
 		}
+		zr.zr = zr.pool.Get().(*zstd.Decoder)
+		zr.zerr = zr.zr.Reset(zr.body)
 		if zr.zerr != nil {
 			return 0, zr.zerr
 		}
@@ -293,10 +365,83 @@ func (zr *zstdReader) Close() error {
 	return zr.body.Close()
 }
 
+// closeDecoder is Close without closing the body.
+func (zr *zstdReader) closeDecoder() {
+	if zr.guard.close() {
+		zr.release()
+	}
+}
+
 func (zr *zstdReader) release() {
 	if zr.zr != nil {
 		zr.zr.Reset(nil)
-		zstdReaderPool.Put(zr.zr)
+		zr.pool.Put(zr.zr)
 		zr.zr = nil
+	}
+}
+
+// brotliReader wraps a request or response body so it can lazily
+// get a decoder from newReader on the first call to Read.
+type brotliReader struct {
+	body      io.ReadCloser // underlying HTTP/1 body framing
+	newReader func(io.Reader) (io.ReadCloser, error)
+	br        io.ReadCloser // lazily-initialized brotli reader
+	berr      error         // any error from the decoder; sticky
+	guard     readGuard     // lets Close run during a Read
+}
+
+func (br *brotliReader) Read(p []byte) (n int, err error) {
+	if !br.guard.start() {
+		return 0, errReadOnClosedBody
+	}
+	defer func() {
+		if br.guard.done() {
+			br.release()
+		}
+	}()
+	if br.berr != nil {
+		return 0, br.berr
+	}
+	if br.br == nil {
+		// net/http uses NoBody for messages without a body, such as a 304.
+		// An empty brotli stream is invalid, so read it as empty like gzip does.
+		if br.body == http.NoBody {
+			br.berr = io.EOF
+			return 0, io.EOF
+		}
+		dec, err := br.newReader(br.body)
+		if err != nil {
+			br.berr = err
+			return 0, err
+		}
+		br.br = dec
+	}
+	n, err = br.br.Read(p)
+	if err != nil {
+		// Usually io.EOF: release the decoder and keep the error.
+		br.release()
+		br.berr = err
+	}
+	return n, err
+}
+
+func (br *brotliReader) Close() error {
+	if br.guard.close() {
+		br.release()
+	}
+	return br.body.Close()
+}
+
+// closeDecoder is Close without closing the body.
+func (br *brotliReader) closeDecoder() {
+	if br.guard.close() {
+		br.release()
+	}
+}
+
+func (br *brotliReader) release() {
+	if br.br != nil {
+		br.br.Close()
+		br.br = nil
 	}
 }

@@ -33,15 +33,6 @@ surrogate pairs, for example:
 JSON.parse(`"\\uD800"`).charCodeAt(0).toString(16) // returns "fffd" instead of "d800"
 ```
 
-### Date
-Conversion from calendar date to epoch timestamp uses the standard Go library which uses `int`, rather than `float` as per
-ECMAScript specification. This means if you pass arguments that overflow int to the `Date()` constructor or  if there is
-an integer overflow, the result will be incorrect, for example:
-
-```javascript
-Date.UTC(1970, 0, 1, 80063993375, 29, 1, -288230376151711740) // returns 29256 instead of 29312
-```
-
 FAQ
 ---
 
@@ -89,16 +80,11 @@ or will be worked on next.
 The ongoing work is done in separate feature branches which are merged into master when appropriate.
 Every commit in these branches represents a relatively stable state (i.e. it compiles and passes all enabled tc39 tests),
 however because the version of tc39 tests I use is quite old, it may be not as well tested as the ES5.1 functionality. Because there are (usually) no major breaking changes between ECMAScript revisions
-it should not break your existing code. You are encouraged to give it a try and report any bugs found. Please do not submit fixes though without discussing it first, as the code could be changed in the meantime.
+it should not break your existing code. You are encouraged to give it a try and report any bugs found.
 
 ### How do I contribute?
 
-Before submitting a pull request please make sure that:
-
-- You followed ECMA standard as close as possible. If adding a new feature make sure you've read the specification,
-do not just base it on a couple of examples that work fine.
-- Your change does not have a significant negative impact on performance (unless it's a bugfix and it's unavoidable)
-- It passes all relevant tc39 tests.
+See CONTRIBUTING.md
 
 Current Status
 --------------

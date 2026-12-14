@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"unicode/utf16"
 
 	"github.com/dlclark/regexp2/v2"
 	"github.com/dop251/goja/unistring"
@@ -63,7 +62,7 @@ func compileRegexp2(src string, multiline, dotAll, ignoreCase, unicode bool) (*r
 	return &regexp2Wrapper{rx: regexp2Pattern}, nil
 }
 
-func (p *regexpPattern) findSubmatchIndex(s String, start int) regexpResult {
+func (p *regexpPattern) findSubmatchIndex(s String, start int) (regexpResult, int) {
 	return p.regexp2Wrapper.findSubmatchIndex(s, start, p.unicode, true)
 }
 
@@ -96,11 +95,11 @@ type regexpObject struct {
 	standard bool
 }
 
-func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, fullUnicode, doCache bool) regexpResult {
+func (r *regexp2Wrapper) findSubmatchIndex(s String, start int, fullUnicode, doCache bool) (regexpResult, int) {
 	if fullUnicode {
 		return r.findSubmatchIndexUnicode(s, start, doCache)
 	}
-	return r.findSubmatchIndexUTF16(s, start, doCache)
+	return r.findSubmatchIndexUTF16(s, start, doCache), start
 }
 
 func (r *regexp2Wrapper) findSubmatchIndexUTF16(s String, start int, doCache bool) regexpResult {
@@ -152,12 +151,11 @@ func (r *regexp2Wrapper) findSubmatchIndexUTF16(s String, start int, doCache boo
 	return result
 }
 
-func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache bool) regexpResult {
+func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache bool) (regexpResult, int) {
 	var runes []rune
 	var posMap []int
 	var mappedStart int
 	var splitPair bool
-	var savedRune rune
 	if cache := r.cache; cache != nil && cache.posMap != nil && cache.target.SameAs(s) {
 		runes, posMap = cache.runes, cache.posMap
 		mappedStart, splitPair = posMapReverseLookup(posMap, start)
@@ -165,10 +163,7 @@ func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache b
 		posMap, runes, mappedStart, splitPair = buildPosMap(&lenientUtf16Decoder{utf16Reader: s.utf16Reader()}, s.Length(), start)
 	}
 	if splitPair {
-		// temporarily set the rune at mappedStart to the second code point of the pair
-		_, second := utf16.EncodeRune(runes[mappedStart])
-		savedRune, runes[mappedStart] = runes[mappedStart], second
-		defer func() { runes[mappedStart] = savedRune }()
+		start = posMap[mappedStart]
 	}
 	var result regexpResult
 	matched := false
@@ -210,7 +205,7 @@ func (r *regexp2Wrapper) findSubmatchIndexUnicode(s String, start int, doCache b
 	} else {
 		r.cache = nil
 	}
-	return result
+	return result, start
 }
 
 func (r *regexp2Wrapper) findAllSubmatchIndexUTF16(s String, start, limit int, sticky bool) []regexpResult {
@@ -313,18 +308,15 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, lim
 	var runes []rune
 	var mappedStart int
 	var splitPair bool
-	var savedRune rune
 	if cache := r.cache; cache != nil && cache.posMap != nil && cache.target.SameAs(s) {
 		runes, posMap = cache.runes, cache.posMap
 		mappedStart, splitPair = posMapReverseLookup(posMap, start)
 	} else {
 		posMap, runes, mappedStart, splitPair = buildPosMap(&lenientUtf16Decoder{utf16Reader: s.utf16Reader()}, s.Length(), start)
 	}
+
 	if splitPair {
-		// temporarily set the rune at mappedStart to the second code point of the pair
-		_, second := utf16.EncodeRune(runes[mappedStart])
-		savedRune, runes[mappedStart] = runes[mappedStart], second
-		defer func() { runes[mappedStart] = savedRune }()
+		start = posMap[mappedStart]
 	}
 	if limit < 0 {
 		limit = len(s) + 1
@@ -363,7 +355,7 @@ func (r *regexp2Wrapper) findAllSubmatchIndexUnicode(s unicodeString, start, lim
 				return false
 			}
 			if result.indexes[0] == result.indexes[1] {
-				start = advanceStringIndex(s, start, false)
+				start = advanceStringIndex(s, start, true)
 			} else {
 				start = result.indexes[1]
 			}
@@ -446,8 +438,8 @@ func (r *regexpObject) execResultToArray(target String, result regexpResult) Val
 		}
 	}
 	match := r.val.runtime.newArrayValues(valueArray)
-	match.self.setOwnStr("input", target, false)
 	match.self.setOwnStr("index", intToValue(int64(matchIndex)), false)
+	match.self.setOwnStr("input", target, false)
 
 	groups := r.val.runtime.createRegexpGroupsObj(valueArray, result.groups)
 
@@ -477,10 +469,11 @@ func (r *regexpObject) getLastIndex() int64 {
 
 func (r *regexpObject) execRegexp(target String) (match bool, result regexpResult) {
 	index := r.getLastIndex()
+	var adjustedIndex int
 	if index >= 0 && index <= int64(target.Length()) {
-		result = r.pattern.findSubmatchIndex(target, int(index))
+		result, adjustedIndex = r.pattern.findSubmatchIndex(target, int(index))
 	}
-	match = len(result.indexes) > 0 && (!r.pattern.sticky || int64(result.indexes[0]) == index)
+	match = len(result.indexes) > 0 && (!r.pattern.sticky || result.indexes[0] == adjustedIndex)
 
 	if r.pattern.global || r.pattern.sticky {
 		var newLastIndex int64

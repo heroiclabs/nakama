@@ -3,6 +3,7 @@ package goja
 import (
 	"fmt"
 	"reflect"
+	"slices"
 
 	"github.com/dop251/goja/unistring"
 )
@@ -59,7 +60,12 @@ type funcObjectImpl interface {
 type baseFuncObject struct {
 	baseObject
 
-	lenProp valueProperty
+	// These are set when the properties exist and have the default attributes (i.e. non-writable, non-enumerable, configurable).
+	// If the attributes change, these are set to nil and the property is added to baseObject.values as normal.
+	lenProp, nameProp Value
+
+	callFn      func(FunctionCall) Value
+	constructFn func(args []Value, newTarget *Object) *Object
 }
 
 type baseJsFuncObject struct {
@@ -121,9 +127,6 @@ type asyncArrowFuncObject struct {
 
 type nativeFuncObject struct {
 	baseFuncObject
-
-	f         func(FunctionCall) Value
-	construct func(args []Value, newTarget *Object) *Object
 }
 
 // iteratorNextFunction contains a special shortcut which can be used to get the next iterator result without
@@ -166,7 +169,7 @@ func (f *nativeFuncObject) source() String {
 }
 
 func (f *nativeFuncObject) export(*objectExportCtx) interface{} {
-	return f.f
+	return f.callFn
 }
 
 func (f *wrappedFuncObject) exportType() reflect.Type {
@@ -186,6 +189,16 @@ func (f *funcObject) _addProto(n unistring.String) Value {
 	return nil
 }
 
+// _addProtoBeforeChange makes sure the lazy "prototype" property keeps its place
+// in the own-key order before another own property is added, redefined or deleted.
+func (f *funcObject) _addProtoBeforeChange(n unistring.String) {
+	if n == "prototype" {
+		f._addProto(n)
+	} else {
+		f._materializePropNames()
+	}
+}
+
 func (f *funcObject) hasAndGetStr(name unistring.String, receiver Value) (Value, bool) {
 	return f.hasAndGetOwnStr(name, f.getOwnPropStr(name), receiver)
 }
@@ -199,12 +212,12 @@ func (f *funcObject) getOwnPropStr(name unistring.String) Value {
 		return v
 	}
 
-	return f.baseObject.getOwnPropStr(name)
+	return f.baseJsFuncObject.getOwnPropStr(name)
 }
 
 func (f *funcObject) setOwnStr(name unistring.String, val Value, throw bool) bool {
-	f._addProto(name)
-	return f.baseObject.setOwnStr(name, val, throw)
+	f._addProtoBeforeChange(name)
+	return f.baseJsFuncObject.setOwnStr(name, val, throw)
 }
 
 func (f *funcObject) setForeignStr(name unistring.String, val, receiver Value, throw bool) (bool, bool) {
@@ -212,23 +225,29 @@ func (f *funcObject) setForeignStr(name unistring.String, val, receiver Value, t
 }
 
 func (f *funcObject) defineOwnPropertyStr(name unistring.String, descr PropertyDescriptor, throw bool) bool {
-	f._addProto(name)
-	return f.baseObject.defineOwnPropertyStr(name, descr, throw)
+	f._addProtoBeforeChange(name)
+	return f.baseJsFuncObject.defineOwnPropertyStr(name, descr, throw)
 }
 
 func (f *funcObject) deleteStr(name unistring.String, throw bool) bool {
-	f._addProto(name)
-	return f.baseObject.deleteStr(name, throw)
+	f._addProtoBeforeChange(name)
+	return f.baseJsFuncObject.deleteStr(name, throw)
 }
 
 func (f *funcObject) addPrototype() Value {
-	proto := f.val.runtime.NewObject()
+	proto := f.val.runtime.newBaseObjectVal()
 	proto.self._putProp("constructor", f.val, true, false, true)
-	return f._putProp("prototype", proto, true, false, false)
+	// Whenever propNames is materialised for an ordinary function, "prototype" is
+	// added to it by _materializePropNames(), so its position is already correct.
+	f._materializePropNames()
+	f.baseObject._prepareValues()
+	prop := valueProp(proto, true, false, false)
+	f.values["prototype"] = prop
+	return prop
 }
 
 func (f *funcObject) hasOwnPropertyStr(name unistring.String) bool {
-	if f.baseObject.hasOwnPropertyStr(name) {
+	if f.baseJsFuncObject.hasOwnPropertyStr(name) {
 		return true
 	}
 
@@ -238,20 +257,27 @@ func (f *funcObject) hasOwnPropertyStr(name unistring.String) bool {
 	return false
 }
 
-func (f *funcObject) stringKeys(all bool, accum []Value) []Value {
-	if all {
-		if _, exists := f.values["prototype"]; !exists {
-			accum = append(accum, asciiString("prototype"))
-		}
+func (f *funcObject) _materializePropNames() {
+	if f.baseFuncObject._materializePropNames() {
+		f.propNames = append(f.propNames, "prototype")
 	}
-	return f.baseFuncObject.stringKeys(all, accum)
+}
+
+func (f *funcObject) stringKeys(all bool, accum []Value) []Value {
+	accum = f.baseJsFuncObject.stringKeys(all, accum)
+	if all && f.propNames == nil {
+		// No own property has been added or changed yet, so the base implementation
+		// returned only "length" and "name". The lazy "prototype" goes after them.
+		accum = append(accum, asciiString("prototype"))
+	}
+	return accum
 }
 
 func (f *funcObject) iterateStringKeys() iterNextFunc {
 	if _, exists := f.values["prototype"]; !exists {
 		f.addPrototype()
 	}
-	return f.baseFuncObject.iterateStringKeys()
+	return f.baseJsFuncObject.iterateStringKeys()
 }
 
 func (f *baseFuncObject) createInstance(newTarget *Object) *Object {
@@ -261,7 +287,202 @@ func (f *baseFuncObject) createInstance(newTarget *Object) *Object {
 	}
 	proto := r.getPrototypeFromCtor(newTarget, nil, r.global.ObjectPrototype)
 
-	return f.val.runtime.newBaseObject(proto, classObject).val
+	return f.val.runtime.CreateObject(proto)
+}
+
+func (f *baseFuncObject) getOwnPropStr(p unistring.String) Value {
+	if ownDesc := f._getShapePropPtr(p); ownDesc != nil && *ownDesc != nil {
+		return &valueProperty{
+			value:        *ownDesc,
+			configurable: true,
+		}
+	}
+	return f.baseObject.getOwnPropStr(p)
+}
+
+func (f *baseFuncObject) getStr(p unistring.String, receiver Value) Value {
+	if ownDesc := f._getShapePropPtr(p); ownDesc != nil && *ownDesc != nil {
+		return *ownDesc
+	}
+	return f.baseObject.getStr(p, receiver)
+}
+
+func (f *baseFuncObject) _getShapePropPtr(p unistring.String) *Value {
+	switch p {
+	case "length":
+		return &f.lenProp
+	case "name":
+		return &f.nameProp
+	}
+	return nil
+}
+
+func (f *baseFuncObject) _materializePropNames() bool {
+	if f.propNames == nil {
+		if f.lenProp != nil {
+			f.propNames = append(f.propNames, "length")
+		}
+		if f.nameProp != nil {
+			f.propNames = append(f.propNames, "name")
+		}
+		return true
+	}
+	return false
+}
+
+func (f *baseFuncObject) _prepareValues() {
+	f.baseObject._prepareValues()
+	f._materializePropNames()
+}
+
+func (f *baseFuncObject) setOwnStr(p unistring.String, v Value, throw bool) bool {
+	ownDesc := f._getShapePropPtr(p)
+	if ownDesc != nil && *ownDesc != nil {
+		f.val.runtime.typeErrorResult(throw, "Cannot assign to read only property '%s'", p)
+		return false
+	}
+
+	f._prepareValues()
+	return f.baseObject.setOwnStr(p, v, throw)
+}
+
+func (f *baseFuncObject) setForeignStr(name unistring.String, val, receiver Value, throw bool) (bool, bool) {
+	ownDesc := f._getShapePropPtr(name)
+	if ownDesc != nil && *ownDesc != nil {
+		f.val.runtime.typeErrorResult(throw, "Cannot assign to read only property '%s'", name)
+		return false, true
+	}
+	return f._setForeignStr(name, f.baseObject.getOwnPropStr(name), val, receiver, throw)
+}
+
+func (f *baseFuncObject) hasOwnPropertyStr(p unistring.String) bool {
+	ownDesc := f._getShapePropPtr(p)
+	if ownDesc != nil && *ownDesc != nil {
+		return true
+	}
+
+	return f.baseObject.hasOwnPropertyStr(p)
+}
+
+func (f *baseFuncObject) defineOwnPropertyStr(name unistring.String, desc PropertyDescriptor, throw bool) bool {
+	ownDesc := f._getShapePropPtr(name)
+	if ownDesc != nil && *ownDesc != nil {
+		if desc.Configurable != FLAG_FALSE && desc.Writable != FLAG_TRUE && desc.Enumerable != FLAG_TRUE && desc.IsData() {
+			// compatible, just the value changed
+			*ownDesc = desc.Value
+			return true
+		}
+		if v, ok := f.baseObject._defineOwnProperty(name, nil, &valueProperty{
+			value:        *ownDesc,
+			configurable: true,
+		}, desc, throw); ok {
+			f._prepareValues()
+			f.values[name] = v
+			*ownDesc = nil
+			return true
+		}
+		return false
+	}
+
+	f._prepareValues()
+	return f.baseObject.defineOwnPropertyStr(name, desc, throw)
+}
+
+func (f *baseFuncObject) deleteStr(name unistring.String, throw bool) bool {
+	ownDesc := f._getShapePropPtr(name)
+	if ownDesc != nil && *ownDesc != nil {
+		*ownDesc = nil
+		f._materializePropNames()
+		f._delete(name)
+		return true
+	}
+
+	return f.baseObject.deleteStr(name, throw)
+}
+
+func (f *baseFuncObject) _deoptimizeProps() {
+	emptyPropNames := f.propNames == nil
+	if f.values == nil {
+		f.values = make(map[unistring.String]Value, 2)
+	}
+	if f.lenProp != nil {
+		if emptyPropNames {
+			f.propNames = append(f.propNames, "length")
+		}
+		f.values["length"] = &valueProperty{
+			value:        f.lenProp,
+			configurable: true,
+		}
+		f.lenProp = nil
+	}
+	if f.nameProp != nil {
+		if emptyPropNames {
+			f.propNames = append(f.propNames, "name")
+		}
+		f.values["name"] = &valueProperty{
+			value:        f.nameProp,
+			configurable: true,
+		}
+		f.nameProp = nil
+	}
+}
+
+func (f *baseFuncObject) iterateStringKeys() iterNextFunc {
+	// Because Object.freeze() updates valueProperties returned by the iterator we have to deoptimise here
+	f._deoptimizeProps()
+	return f.baseObject.iterateStringKeys()
+}
+
+func (f *baseFuncObject) stringKeys(all bool, keys []Value) []Value {
+	if f.propNames == nil {
+		if all {
+			keys = append(keys, stringValueLength, stringValueName)
+		}
+		return keys
+	}
+	f.ensurePropOrder()
+	keys = slices.Grow(keys, len(f.propNames))
+	if all {
+		for _, k := range f.propNames {
+			keys = append(keys, stringValueFromRaw(k))
+		}
+	} else {
+		for _, k := range f.propNames {
+			prop := f.getOwnPropStr(k)
+			if prop == nil {
+				// A lazy property whose key is reserved in propNames but whose value
+				// has not been created yet. The only such property is
+				// funcObject.prototype, which is non-enumerable, so it must not be
+				// included here. This relies on it being the only nil-valued entry;
+				// an enumerable lazy property would need its own handling.
+				continue
+			}
+			if prop, ok := prop.(*valueProperty); ok && !prop.enumerable {
+				continue
+			}
+			keys = append(keys, stringValueFromRaw(k))
+		}
+	}
+	return keys
+}
+
+func (f *baseFuncObject) _putProp(name unistring.String, value Value, writable, enumerable, configurable bool) Value {
+	ownDesc := f._getShapePropPtr(name)
+	if ownDesc != nil && *ownDesc != nil {
+		if !writable && !enumerable && configurable {
+			*ownDesc = value
+			return &valueProperty{
+				value:        value,
+				writable:     writable,
+				enumerable:   enumerable,
+				configurable: configurable,
+			}
+		}
+		*ownDesc = nil
+	}
+	f._prepareValues()
+
+	return f.baseObject._putProp(name, value, writable, enumerable, configurable)
 }
 
 func (f *baseJsFuncObject) source() String {
@@ -275,10 +496,10 @@ func (f *baseJsFuncObject) construct(args []Value, newTarget *Object) *Object {
 	r := f.val.runtime
 	proto := r.getPrototypeFromCtor(newTarget, nil, r.global.ObjectPrototype)
 
-	obj := r.newBaseObject(proto, classObject).val
+	obj := f.val.runtime.CreateObject(proto)
 	ret := f.call(FunctionCall{
 		This:      obj,
-		Arguments: args,
+		Arguments: nilSafeArgs(args),
 	}, newTarget)
 
 	if ret, ok := ret.(*Object); ok {
@@ -291,12 +512,13 @@ func (f *classFuncObject) Call(FunctionCall) Value {
 	panic(f.val.runtime.NewTypeError("Class constructor cannot be invoked without 'new'"))
 }
 
-func (f *classFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
+func (f *classFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn, f.constructFn = f.Call, f.construct
 }
 
 func (f *classFuncObject) vmCall(vm *vm, n int) {
-	f.Call(FunctionCall{})
+	f.Call(FunctionCall{This: _undefined})
 }
 
 func (f *classFuncObject) exportType() reflect.Type {
@@ -314,7 +536,7 @@ func (f *classFuncObject) export(*objectExportCtx) interface{} {
 func (f *classFuncObject) createInstance(args []Value, newTarget *Object) (instance *Object) {
 	if f.derived {
 		if ctor := f.prototype.self.assertConstructor(); ctor != nil {
-			instance = ctor(args, newTarget)
+			instance = ctor(nilSafeArgs(args), newTarget)
 		} else {
 			panic(f.val.runtime.NewTypeError("Super constructor is not a constructor"))
 		}
@@ -394,10 +616,6 @@ func (f *classFuncObject) construct(args []Value, newTarget *Object) *Object {
 	}
 }
 
-func (f *classFuncObject) assertConstructor() func(args []Value, newTarget *Object) *Object {
-	return f.construct
-}
-
 func (f *baseJsFuncObject) Call(call FunctionCall) Value {
 	return f.call(call, nil)
 }
@@ -467,11 +685,11 @@ func (f *baseJsFuncObject) _call(args []Value, newTarget, this Value) Value {
 }
 
 func (f *baseJsFuncObject) call(call FunctionCall, newTarget Value) Value {
-	return f._call(call.Arguments, newTarget, nilSafe(call.This))
+	return f._call(call.Arguments, newTarget, call.This)
 }
 
 func (f *baseJsFuncObject) export(*objectExportCtx) interface{} {
-	return f.Call
+	return f.callFn
 }
 
 func (f *baseFuncObject) exportType() reflect.Type {
@@ -482,12 +700,22 @@ func (f *baseFuncObject) typeOf() String {
 	return stringFunction
 }
 
-func (f *baseJsFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
+func (f *baseFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
+	return f.callFn, f.callFn != nil
 }
 
-func (f *funcObject) assertConstructor() func(args []Value, newTarget *Object) *Object {
-	return f.construct
+func (f *baseFuncObject) assertConstructor() func(args []Value, newTarget *Object) *Object {
+	return f.constructFn
+}
+
+func (f *baseJsFuncObject) init(name unistring.String, length Value) {
+	f.baseFuncObject.init(name, length)
+	f.callFn = f.Call
+}
+
+func (f *funcObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.constructFn = f.construct
 }
 
 func (f *baseJsFuncObject) vmCall(vm *vm, n int) {
@@ -500,8 +728,9 @@ func (f *baseJsFuncObject) vmCall(vm *vm, n int) {
 	vm.stack[vm.sp-n-1], vm.stack[vm.sp-n-2] = vm.stack[vm.sp-n-2], vm.stack[vm.sp-n-1]
 }
 
-func (f *arrowFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
+func (f *arrowFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn = f.Call
 }
 
 func (f *arrowFuncObject) vmCall(vm *vm, n int) {
@@ -515,18 +744,9 @@ func (f *arrowFuncObject) vmCall(vm *vm, n int) {
 	vm.newTarget = f.newTarget
 }
 
-func (f *arrowFuncObject) export(*objectExportCtx) interface{} {
-	return f.Call
-}
-
 func (f *baseFuncObject) init(name unistring.String, length Value) {
-	f.baseObject.init()
-
-	f.lenProp.configurable = true
-	f.lenProp.value = length
-	f._put("length", &f.lenProp)
-
-	f._putProp("name", stringValueFromRaw(name), false, false, true)
+	f.lenProp = length
+	f.nameProp = stringValueFromRaw(name)
 }
 
 func hasInstance(val *Object, v Value) bool {
@@ -558,7 +778,7 @@ func (f *nativeFuncObject) defaultConstruct(ccall func(ConstructorCall) *Object,
 	obj := f.createInstance(newTarget)
 	ret := ccall(ConstructorCall{
 		This:      obj,
-		Arguments: args,
+		Arguments: nilSafeArgs(args),
 		NewTarget: newTarget,
 	})
 
@@ -568,19 +788,12 @@ func (f *nativeFuncObject) defaultConstruct(ccall func(ConstructorCall) *Object,
 	return obj
 }
 
-func (f *nativeFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	if f.f != nil {
-		return f.f, true
-	}
-	return nil, false
-}
-
 func (f *nativeFuncObject) vmCall(vm *vm, n int) {
-	if f.f != nil {
+	if f.callFn != nil {
 		vm.pushCtx()
 		vm.prg = nil
 		vm.sb = vm.sp - n // so that [sb-1] points to the callee
-		ret := f.f(FunctionCall{
+		ret := f.callFn(FunctionCall{
 			Arguments: vm.stack[vm.sp-n : vm.sp],
 			This:      vm.stack[vm.sp-n-2],
 		})
@@ -594,10 +807,6 @@ func (f *nativeFuncObject) vmCall(vm *vm, n int) {
 	}
 	vm.sp -= n + 1
 	vm.pc++
-}
-
-func (f *nativeFuncObject) assertConstructor() func(args []Value, newTarget *Object) *Object {
-	return f.construct
 }
 
 func (f *boundFuncObject) hasInstance(v Value) bool {
@@ -636,24 +845,18 @@ func (f *asyncFuncObject) Call(call FunctionCall) Value {
 	return f.asyncCall(call, f.baseJsFuncObject.vmCall)
 }
 
-func (f *asyncFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
-}
-
-func (f *asyncFuncObject) export(*objectExportCtx) interface{} {
-	return f.Call
+func (f *asyncFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn = f.Call
 }
 
 func (f *asyncArrowFuncObject) Call(call FunctionCall) Value {
 	return f.asyncCall(call, f.arrowFuncObject.vmCall)
 }
 
-func (f *asyncArrowFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
-}
-
-func (f *asyncArrowFuncObject) export(*objectExportCtx) interface{} {
-	return f.Call
+func (f *asyncArrowFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn = f.Call
 }
 
 func (f *asyncArrowFuncObject) vmCall(vm *vm, n int) {
@@ -664,12 +867,9 @@ func (f *asyncMethodFuncObject) Call(call FunctionCall) Value {
 	return f.asyncCall(call, f.methodFuncObject.vmCall)
 }
 
-func (f *asyncMethodFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
-}
-
-func (f *asyncMethodFuncObject) export(ctx *objectExportCtx) interface{} {
-	return f.Call
+func (f *asyncMethodFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn = f.Call
 }
 
 func (f *asyncMethodFuncObject) vmCall(vm *vm, n int) {
@@ -704,7 +904,7 @@ func (ar *asyncRunner) onFulfilled(call FunctionCall) Value {
 	}()
 	arg := call.Argument(0)
 	res, resType, ex := ar.gen.next(arg)
-	ar.step(res, resType == resultNormal, ex)
+	_ = ar.step(res, resType == resultNormal, ex)
 	return _undefined
 }
 
@@ -715,32 +915,47 @@ func (ar *asyncRunner) onRejected(call FunctionCall) Value {
 	}()
 	reason := call.Argument(0)
 	res, resType, ex := ar.gen.nextThrow(reason)
-	ar.step(res, resType == resultNormal, ex)
+	_ = ar.step(res, resType == resultNormal, ex)
 	return _undefined
 }
 
-func (ar *asyncRunner) step(res Value, done bool, ex *Exception) {
+func (ar *asyncRunner) step(res Value, done bool, ex *Exception) *Exception {
 	r := ar.f.runtime
-	if done || ex != nil {
-		if ex == nil {
-			ar.promiseCap.resolve(res)
-		} else {
-			ar.promiseCap.reject(ex.val)
+	for {
+		if done || ex != nil {
+			if ex == nil {
+				ar.promiseCap.resolve(res)
+			} else {
+				ar.promiseCap.reject(ex.val)
+			}
+			return ex
 		}
-		return
-	}
 
-	// await
-	promise := r.promiseResolve(r.getPromise(), res)
-	promise.self.(*Promise).addReactions(&promiseReaction{
-		typ:         promiseReactionFulfill,
-		handler:     &jobCallback{callback: ar.onFulfilled},
-		asyncRunner: ar,
-	}, &promiseReaction{
-		typ:         promiseReactionReject,
-		handler:     &jobCallback{callback: ar.onRejected},
-		asyncRunner: ar,
-	})
+		// await
+		var promise *Object
+		ex = r.vm.try(func() {
+			promise = r.promiseResolve(r.getPromise(), res)
+		})
+		if ex != nil {
+			// Await() propagates an abrupt completion from PromiseResolve() as a throw at the
+			// await expression, so resume the generator with the exception. It may be caught
+			// (or run finally blocks) inside the async function.
+			var resType resultType
+			res, resType, ex = ar.gen.nextThrow(ex.val)
+			done = resType == resultNormal
+			continue
+		}
+		promise.self.(*Promise).addReactions(&promiseReaction{
+			typ:         promiseReactionFulfill,
+			handler:     &jobCallback{callback: ar.onFulfilled},
+			asyncRunner: ar,
+		}, &promiseReaction{
+			typ:         promiseReactionReject,
+			handler:     &jobCallback{callback: ar.onRejected},
+			asyncRunner: ar,
+		})
+		return nil
+	}
 }
 
 func (ar *asyncRunner) start(nArgs int) {
@@ -748,15 +963,16 @@ func (ar *asyncRunner) start(nArgs int) {
 	ar.gen.vm = r.vm
 	ar.promiseCap = r.newPromiseCapability(r.getPromise())
 	sp := r.vm.sp
-	ar.gen.enter()
+	ctx := ar.gen.enter()
+	// Deferred so that the frames are also popped if step() is aborted by an uncatchable panic (e.g. an
+	// Interrupt). Otherwise the call stack never becomes empty again and the job queue is never drained.
+	defer ar.gen.leaveNext(ctx)
 	ar.vmCall(r.vm, nArgs)
 	res, resType, ex := ar.gen.step()
-	ar.step(res, resType == resultNormal, ex)
+	ex = ar.step(res, resType == resultNormal, ex)
 	if ex != nil {
 		r.vm.sp = sp - nArgs - 2
 	}
-	r.vm.popTryFrame()
-	r.vm.popCtx()
 }
 
 type generator struct {
@@ -771,11 +987,13 @@ func (g *generator) storeLengths() {
 	g.tryStackLen, g.iterStackLen, g.refStackLen = uint32(len(g.vm.tryStack)), uint32(len(g.vm.iterStack)), uint32(len(g.vm.refStack))
 }
 
-func (g *generator) enter() {
+func (g *generator) enter() (ctx genEnterNextCtx) {
 	g.vm.pushCtx()
+	ctx.callStackLen, ctx.tryStackLen = len(g.vm.callStack), len(g.vm.tryStack)
 	g.vm.pushTryFrame(tryPanicMarker, -1)
 	g.vm.prg, g.vm.sb, g.vm.pc = nil, -1, -2 // so that vm.run() halts after ret
 	g.storeLengths()
+	return
 }
 
 func (g *generator) enterNextFinallyFrame() (canContinue bool) {
@@ -797,7 +1015,11 @@ func (g *generator) enterNextFinallyFrame() (canContinue bool) {
 			vm.stash = tf.stash
 			vm.privEnv = tf.privEnv
 			vm.pc = int(tf.finallyPos)
-			tf.catchPos = tryPanicMarker
+			// Use -1 rather than tryPanicMarker so that handleThrow() treats this as a regular
+			// frame with no handler: it will pop the frame and continue unwinding through any
+			// enclosing finally blocks. If this state ever needs to be distinguished from an
+			// ordinary no-handler frame, this should become a dedicated marker instead.
+			tf.catchPos = -1
 			tf.finallyPos = -1
 			tf.finallyRet = -2 // -1 would cause it to continue after leaveFinally
 			return true
@@ -830,6 +1052,13 @@ func (g *generator) step() (res Value, resultType resultType, ex *Exception) {
 					vm.popTryFrame()
 				}
 				return
+			}
+
+			if !vm.halted() {
+				// An exception thrown by a nested call (e.g. a constructor) was caught by
+				// handleThrow(), which set pc to a catch/finally handler. runTryInner() returned
+				// without executing it, so continue running.
+				continue
 			}
 
 			if vm.prg != nil && vm.pc == -2 { // normal exit from finally
@@ -872,37 +1101,47 @@ func (g *generator) step() (res Value, resultType resultType, ex *Exception) {
 	return
 }
 
-func (g *generator) enterNext() {
+type genEnterNextCtx struct {
+	callStackLen, tryStackLen int
+}
+
+func (g *generator) enterNext() (ctx genEnterNextCtx) {
 	g.vm.pushCtx()
+	ctx.callStackLen, ctx.tryStackLen = len(g.vm.callStack), len(g.vm.tryStack)
 	g.vm.pushTryFrame(tryPanicMarker, -1)
 	g.vm.callStack = append(g.vm.callStack, context{pc: -2}) // extra frame so that vm.run() halts after ret
 	g.storeLengths()
 	g.vm.resume(&g.ctx)
+	return
+}
+
+func (g *generator) leaveNext(ctx genEnterNextCtx) {
+	g.vm.callStack = g.vm.callStack[:ctx.callStackLen]
+	g.vm.tryStack = g.vm.tryStack[:ctx.tryStackLen]
+	g.vm.popCtx()
 }
 
 func (g *generator) next(v Value) (Value, resultType, *Exception) {
-	g.enterNext()
+	ctx := g.enterNext()
+	defer g.leaveNext(ctx)
+
 	if v != nil {
 		g.vm.push(v)
 	}
 	res, done, ex := g.step()
-	g.vm.popTryFrame()
-	g.vm.popCtx()
 	return res, done, ex
 }
 
 func (g *generator) nextThrow(v interface{}) (Value, resultType, *Exception) {
-	g.enterNext()
+	ctx := g.enterNext()
+	defer g.leaveNext(ctx)
+
 	ex := g.vm.handleThrow(v)
 	if ex != nil {
-		g.vm.popTryFrame()
-		g.vm.popCtx()
 		return nil, resultNormal, ex
 	}
 
 	res, resType, ex := g.step()
-	g.vm.popTryFrame()
-	g.vm.popCtx()
 	return res, resType, ex
 }
 
@@ -911,18 +1150,17 @@ func (g *generatorObject) init(vmCall func(*vm, int), nArgs int) {
 	vm := g.val.runtime.vm
 	g.gen.vm = vm
 
-	g.gen.enter()
+	ctx := g.gen.enter()
+	defer g.gen.leaveNext(ctx) // see asyncRunner.start()
 	vmCall(vm, nArgs)
 
 	_, _, ex := g.gen.step()
 
-	vm.popTryFrame()
 	if ex != nil {
 		panic(ex)
 	}
 
 	g.state = genStateSuspendedStart
-	vm.popCtx()
 }
 
 func (g *generatorObject) validate() {
@@ -1022,7 +1260,7 @@ func (g *generatorObject) tryCallDelegated(fn func() (Value, bool)) (ret Value, 
 }
 
 func (g *generatorObject) callDelegated(method func(FunctionCall) Value, v Value) (Value, bool) {
-	res := g.val.runtime.toObject(method(FunctionCall{This: g.delegated.iterator, Arguments: []Value{v}}))
+	res := g.val.runtime.toObject(method(FunctionCall{This: g.delegated.iterator, Arguments: []Value{nilSafe(v)}}))
 	if iteratorComplete(res) {
 		g.delegated = nil
 		return iteratorValue(res), true
@@ -1042,7 +1280,7 @@ func (g *generatorObject) nextResult(v Value) (Value, bool) {
 			if g.delegated.nextRes != nil {
 				value, valid = g.delegated.nextRes(v)
 			} else {
-				res := g.val.runtime.toObject(g.delegated.next(FunctionCall{This: g.delegated.iterator, Arguments: []Value{v}}))
+				res := g.val.runtime.toObject(g.delegated.next(FunctionCall{This: g.delegated.iterator, Arguments: []Value{nilSafe(v)}}))
 				value = iteratorValue(res)
 				valid = !iteratorComplete(res)
 			}
@@ -1148,13 +1386,14 @@ func (g *generatorObject) _return(v Value) Value {
 
 	g.gen.returning = v
 	g.state = genStateExecuting
-	g.gen.enterNext()
+	ctx := g.gen.enterNext()
+	// Deferred before enterNextFinallyFrame() and restoreStacks(): both may close iterators, i.e. run JS that can
+	// be interrupted.
+	defer g.gen.leaveNext(ctx)
 	canContinue := g.gen.enterNextFinallyFrame()
 	if !canContinue {
 		vm := g.gen.vm
 		g.state = genStateCompleted
-
-		vm.popTryFrame()
 
 		ex := vm.restoreStacks(g.gen.iterStackLen, g.gen.refStackLen)
 
@@ -1162,16 +1401,11 @@ func (g *generatorObject) _return(v Value) Value {
 			panic(ex)
 		}
 
-		vm.callStack = vm.callStack[:len(vm.callStack)-1]
 		vm.sp = vm.sb - 1
-		vm.popCtx()
 
 		return g.val.runtime.createIterResultObject(v, true)
 	}
 	res, done, ex := g.gen.step()
-	vm := g.gen.vm
-	vm.popTryFrame()
-	vm.popCtx()
 
 	return g.step(res, done, ex)
 }
@@ -1207,12 +1441,9 @@ func (f *generatorFuncObject) Call(call FunctionCall) Value {
 	return f.generatorCall(f.baseJsFuncObject.vmCall, len(call.Arguments))
 }
 
-func (f *generatorFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
-}
-
-func (f *generatorFuncObject) export(*objectExportCtx) interface{} {
-	return f.Call
+func (f *generatorFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn = f.Call
 }
 
 func (f *generatorFuncObject) assertConstructor() func(args []Value, newTarget *Object) *Object {
@@ -1228,10 +1459,7 @@ func (f *generatorMethodFuncObject) Call(call FunctionCall) Value {
 	return f.generatorCall(f.methodFuncObject.vmCall, len(call.Arguments))
 }
 
-func (f *generatorMethodFuncObject) assertCallable() (func(FunctionCall) Value, bool) {
-	return f.Call, true
-}
-
-func (f *generatorMethodFuncObject) export(*objectExportCtx) interface{} {
-	return f.Call
+func (f *generatorMethodFuncObject) init(name unistring.String, length Value) {
+	f.baseJsFuncObject.init(name, length)
+	f.callFn = f.Call
 }
