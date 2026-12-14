@@ -363,10 +363,13 @@ func (expr *Expression) nextSecond(t time.Time, actualDaysOfMonthList []int) tim
 // lastSecond() assumes all other fields are exactly matched
 // to the cron expression
 func (expr *Expression) lastSecond(t time.Time, actualDaysOfMonthList []int) time.Time {
-	// candidate second
-	v := t.Second() - 1
+	// The current whole second is eligible only when t has a fractional part.
+	v := t.Second()
+	if t.Nanosecond() > 0 {
+		v++
+	}
 	i := sort.SearchInts(expr.secondList, v)
-	if i == len(expr.secondList) || expr.secondList[i] != v {
+	if i == 0 {
 		return expr.lastMinute(t, false, actualDaysOfMonthList)
 	}
 
@@ -376,7 +379,7 @@ func (expr *Expression) lastSecond(t time.Time, actualDaysOfMonthList []int) tim
 		t.Day(),
 		t.Hour(),
 		t.Minute(),
-		expr.secondList[i],
+		expr.secondList[i-1],
 		0,
 		t.Location())
 }
