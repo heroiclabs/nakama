@@ -506,7 +506,7 @@ func (r *Runtime) getSetRecord(value Value) *setRecord {
 	rawSize := nilSafe(o.self.getStr("size", nil))
 	// 3. Let numberSize be ? ToNumber(rawSize).
 	// 4. NOTE: If rawSize is undefined, then numberSize will be NaN.
-	numberSize := rawSize.ToNumber()
+	numberSize := toNumberValue(rawSize)
 	// 5. If numberSize is NaN, throw a TypeError exception.
 	if IsNaN(numberSize) {
 		panic(r.NewTypeError("size is NaN"))
@@ -568,7 +568,6 @@ func (r *Runtime) createSetProto(val *Object) objectImpl {
 	o.setOwnStr("size", &valueProperty{
 		getterFunc:   r.newNativeFunc(r.setProto_getSize, "get size", 0),
 		accessor:     true,
-		writable:     true,
 		configurable: true,
 	}, true)
 

@@ -263,8 +263,8 @@ func (r *Runtime) builtin_newMap(args []Value, newTarget *Object) *Object {
 			} else {
 				iter.iterate(func(item Value) {
 					itemObj := r.toObject(item)
-					k := itemObj.self.getIdx(i0, nil)
-					v := itemObj.self.getIdx(i1, nil)
+					k := nilSafe(itemObj.self.getIdx(i0, nil))
+					v := nilSafe(itemObj.self.getIdx(i1, nil))
 					adderFn(FunctionCall{This: o, Arguments: []Value{k, v}})
 				})
 			}
@@ -330,7 +330,6 @@ func (r *Runtime) createMapProto(val *Object) objectImpl {
 	o.setOwnStr("size", &valueProperty{
 		getterFunc:   r.newNativeFunc(r.mapProto_getSize, "get size", 0),
 		accessor:     true,
-		writable:     true,
 		configurable: true,
 	}, true)
 	o._putProp("keys", r.newNativeFunc(r.mapProto_keys, "keys", 0), true, false, true)

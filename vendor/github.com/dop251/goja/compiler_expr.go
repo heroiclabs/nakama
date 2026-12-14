@@ -794,7 +794,7 @@ func (e *compiledSuperBracketExpr) emitUnary(prepare, body func(), postfix, putO
 	if !putOnStack {
 		e.c.emitLoadThis()
 		e.member.emitGetter(true)
-		e.c.emit(loadSuper, dupLast(3), getElemRecv)
+		e.c.emit(loadSuper, getElemRecvKeepKey)
 		body()
 		e.addSrcMap()
 		if e.c.scope.strict {
@@ -806,7 +806,7 @@ func (e *compiledSuperBracketExpr) emitUnary(prepare, body func(), postfix, putO
 		if !postfix {
 			e.c.emitLoadThis()
 			e.member.emitGetter(true)
-			e.c.emit(loadSuper, dupLast(3), getElemRecv)
+			e.c.emit(loadSuper, getElemRecvKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -821,7 +821,7 @@ func (e *compiledSuperBracketExpr) emitUnary(prepare, body func(), postfix, putO
 			e.c.emit(loadUndef)
 			e.c.emitLoadThis()
 			e.member.emitGetter(true)
-			e.c.emit(loadSuper, dupLast(3), getElemRecv)
+			e.c.emit(loadSuper, getElemRecvKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -1043,7 +1043,7 @@ func (e *compiledBracketExpr) emitUnary(prepare, body func(), postfix, putOnStac
 	if !putOnStack {
 		e.left.emitGetter(true)
 		e.member.emitGetter(true)
-		e.c.emit(dupLast(2), getElem)
+		e.c.emit(getElemKeepKey)
 		body()
 		e.addSrcMap()
 		if e.c.scope.strict {
@@ -1055,7 +1055,7 @@ func (e *compiledBracketExpr) emitUnary(prepare, body func(), postfix, putOnStac
 		if !postfix {
 			e.left.emitGetter(true)
 			e.member.emitGetter(true)
-			e.c.emit(dupLast(2), getElem)
+			e.c.emit(getElemKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -1070,7 +1070,7 @@ func (e *compiledBracketExpr) emitUnary(prepare, body func(), postfix, putOnStac
 			e.c.emit(loadUndef)
 			e.left.emitGetter(true)
 			e.member.emitGetter(true)
-			e.c.emit(dupLast(2), getElem)
+			e.c.emit(getElemKeepKey)
 			if prepare != nil {
 				prepare()
 			}
@@ -1500,6 +1500,14 @@ func (e *compiledFunctionLiteral) compile() (prg *Program, name unistring.String
 		e.c.compileDeclList(e.declarationList, false)
 		e.c.createFunctionBindings(funcs)
 		e.c.compileLexicalDeclarationsFuncBody(body, calleeBinding)
+		if e.typ != funcArrow {
+			// A var named 'arguments' in the body starts with the arguments object, unless
+			// a parameter has that name (FunctionDeclarationInstantiation, steps 22 and 28).
+			if b := varScope.boundNames["arguments"]; b != nil && b.isVar && s.boundNames["arguments"] == nil {
+				s.argsNeeded = true
+				s.bindName("arguments")
+			}
+		}
 		for _, b := range varScope.bindings {
 			if b.isVar {
 				if parentBinding := s.boundNames[b.name]; parentBinding != nil && parentBinding != calleeBinding {
@@ -1561,7 +1569,7 @@ func (e *compiledFunctionLiteral) compile() (prg *Program, name unistring.String
 			e.c.throwSyntaxError(e.offset, "'arguments' is not allowed in class field initializer or static initialization block")
 		}
 		b, created := s.bindNameLexical("arguments", false, 0)
-		if created || b.isVar {
+		if !b.isArg && (created || b.isVar) {
 			if !s.argsInStash {
 				s.moveArgsToStash()
 			}
@@ -2172,10 +2180,14 @@ func (e *compiledClassLiteral) compileFieldsAndStaticBlocks(elements []clsElemen
 				e.c.emit(loadComputedKey(valIdx))
 				valIdx++
 			}
+			named := false
 			if init := elt.initializer; init != nil {
 				if !elt.computed {
 					e.c.emitNamedOrConst(init, elt.key)
 				} else {
+					if fn, ok := init.(*compiledFunctionLiteral); ok {
+						named = fn.name == nil
+					}
 					e.c.emitExpr(init, true)
 				}
 			} else {
@@ -2186,7 +2198,11 @@ func (e *compiledClassLiteral) compileFieldsAndStaticBlocks(elements []clsElemen
 					idx: elt.privateName.idx,
 				})
 			} else if elt.computed {
-				e.c.emit(defineProp{})
+				if named {
+					e.c.emit(definePropNamed)
+				} else {
+					e.c.emit(defineProp{})
+				}
 			} else {
 				e.c.emit(definePropKeyed(elt.key))
 			}
@@ -2863,9 +2879,9 @@ func (e *compiledObjectLiteral) emitGetter(putOnStack bool) {
 				switch prop.Kind {
 				case ast.PropertyKindValue:
 					if ne != nil {
-						e.c.emit(setElem1Named)
+						e.c.emit(definePropNamed)
 					} else {
-						e.c.emit(setElem1)
+						e.c.emit(defineProp{})
 					}
 				case ast.PropertyKindMethod:
 					e.c.emit(&defineMethod{enumerable: true})
@@ -3248,6 +3264,9 @@ func (c *compiler) compileAssignExpression(v *ast.AssignExpression) compiledExpr
 		right:    c.compileExpression(v.Right),
 		operator: v.Operator,
 	}
+	if v.ParenthesizedLeft {
+		r.right = &compiledUnnamedExpr{r.right}
+	}
 	r.init(c, v.Idx0())
 	return r
 }
@@ -3325,6 +3344,12 @@ func (e *compiledClassLiteral) emitNamed(name unistring.String) {
 	e.emitGetter(true)
 }
 
+// compiledUnnamedExpr wraps an expression assigned to an identifier in parentheses, e.g. (a) = function() {}.
+// Such a target is not an IdentifierRef, so the expression is evaluated without being named after it.
+type compiledUnnamedExpr struct {
+	compiledExpr
+}
+
 func (c *compiler) emitPattern(pattern ast.Pattern, emitter func(target, init compiledExpr), putOnStack bool) {
 	switch pattern := pattern.(type) {
 	case *ast.ObjectPattern:
@@ -3366,23 +3391,29 @@ func (c *compiler) emitObjectPattern(pattern *ast.ObjectPattern, emitAssign func
 			c.emit(_toPropertyKey{})
 			var target ast.Expression
 			var initializer ast.Expression
+			parenthesized := false
 			if e, ok := prop.Value.(*ast.AssignExpression); ok {
 				target = e.Left
 				initializer = e.Right
+				parenthesized = e.ParenthesizedLeft
 			} else {
 				target = prop.Value
 			}
-			c.emitAssign(target, c.compilePatternInitExpr(func() {
+			init := c.compilePatternInitExpr(func() {
 				c.emit(getKey)
-			}, initializer, prop.Idx0()), emitAssign)
+			}, initializer, prop.Idx0())
+			if parenthesized {
+				init = &compiledUnnamedExpr{init}
+			}
+			c.emitAssign(target, init, emitAssign)
 		default:
 			c.throwSyntaxErrorf(int(prop.Idx0()-1), "Unsupported AssignmentProperty type: %T", prop)
 		}
 	}
 	if pattern.Rest != nil {
-		emitAssign(c.compileExpression(pattern.Rest), c.compileEmitterExpr(func() {
+		c.emitAssign(pattern.Rest, c.compileEmitterExpr(func() {
 			c.emit(copyRest)
-		}, pattern.Rest.Idx0()))
+		}, pattern.Rest.Idx0()), emitAssign)
 		c.emit(pop)
 	}
 	if !putOnStack {
@@ -3397,9 +3428,13 @@ func (c *compiler) emitArrayPattern(pattern *ast.ArrayPattern, emitAssign func(t
 		case nil:
 			c.emit(iterGetNextOrUndef{}, pop)
 		case *ast.AssignExpression:
-			c.emitAssign(elt.Left, c.compilePatternInitExpr(func() {
+			init := c.compilePatternInitExpr(func() {
 				c.emit(iterGetNextOrUndef{})
-			}, elt.Right, elt.Idx0()), emitAssign)
+			}, elt.Right, elt.Idx0())
+			if elt.ParenthesizedLeft {
+				init = &compiledUnnamedExpr{init}
+			}
+			c.emitAssign(elt.Left, init, emitAssign)
 		default:
 			c.emitAssign(elt, c.compileEmitterExpr(func() {
 				c.emit(iterGetNextOrUndef{})

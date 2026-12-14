@@ -47,7 +47,7 @@ func (r *Runtime) weakSetValueRefs(v Value) *weakMapRefs {
 	if refs := r.getWeakMapRefs(v, true); refs != nil {
 		return refs
 	}
-	panic(r.NewTypeError("Invalid value used in weak set: %s", nilSafe(v).String()))
+	panic(r.NewTypeError("Invalid value used in weak set: %s", v.String()))
 }
 
 func (r *Runtime) builtin_newWeakSet(args []Value, newTarget *Object) *Object {

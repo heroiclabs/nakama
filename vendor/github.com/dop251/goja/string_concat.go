@@ -149,13 +149,7 @@ func (s *concatString) StrictEquals(other Value) bool {
 }
 
 func (s *concatString) baseObject(r *Runtime) *Object {
-	if left, right := s.load(); right == nil {
-		return left.baseObject(r)
-	}
-	ss := r.getStringSingleton()
-	ss.value = s
-	ss.setLength()
-	return ss.val
+	return r.baseObjectNonObject(s)
 }
 
 func (s *concatString) Export() interface{} {

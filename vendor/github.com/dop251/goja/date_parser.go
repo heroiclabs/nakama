@@ -271,6 +271,9 @@ func parseDateOtherString(s string) (date, bool) {
 			if !hasTime || !ok {
 				s = s[1:]
 				if val, s, ok = getDigits(s, 1, 9); ok {
+					if hasYear {
+						return date{}, false
+					}
 					d.year = val
 					if c == '-' {
 						if d.year == 0 {
@@ -310,6 +313,9 @@ func parseDateOtherString(s string) (date, bool) {
 						continue
 					}
 				}
+			} else if hasYear && (n-len(s) > 2 || val < 1 || val > 31) {
+				// This can only be a second year, e.g. 00 in "2021-05-00".
+				return date{}, false
 			} else if n-len(s) > 2 {
 				d.year = val
 				hasYear = true

@@ -268,12 +268,18 @@ func (r *Runtime) bigintproto_toString(call FunctionCall) Value {
 }
 
 func (r *Runtime) bigint_asIntN(call FunctionCall) Value {
-	bits := r.toIndex(call.Argument(0).ToNumber())
+	bits := r.toIndex64(toNumberValue(call.Argument(0)))
 	bigint := toBigInt(call.Argument(1))
 
-	twoToBits := new(big.Int).Lsh(big1, uint(bits))
+	// Avoid allocating 2^bits when the value is already in range.
+	if b := (*big.Int)(bigint); bits > 0 && int64(b.BitLen()) < bits {
+		return bigint
+	}
+
+	bitsInt := toIntStrict(bits)
+	twoToBits := new(big.Int).Lsh(big1, uint(bitsInt))
 	mod := new(big.Int).Mod((*big.Int)(bigint), twoToBits)
-	if bits > 0 && mod.Cmp(new(big.Int).Lsh(big1, uint(bits-1))) >= 0 {
+	if bits > 0 && mod.Cmp(new(big.Int).Lsh(big1, uint(bitsInt-1))) >= 0 {
 		return (*valueBigInt)(mod.Sub(mod, twoToBits))
 	} else {
 		return (*valueBigInt)(mod)
@@ -281,9 +287,13 @@ func (r *Runtime) bigint_asIntN(call FunctionCall) Value {
 }
 
 func (r *Runtime) bigint_asUintN(call FunctionCall) Value {
-	bits := r.toIndex(call.Argument(0).ToNumber())
+	bits := r.toIndex64(toNumberValue(call.Argument(0)))
 	bigint := (*big.Int)(toBigInt(call.Argument(1)))
-	ret := new(big.Int).Mod(bigint, new(big.Int).Lsh(big1, uint(bits)))
+	// Avoid allocating 2^bits when the value is already in range.
+	if bigint.Sign() >= 0 && int64(bigint.BitLen()) <= bits {
+		return (*valueBigInt)(bigint)
+	}
+	ret := new(big.Int).Mod(bigint, new(big.Int).Lsh(big1, uint(toIntStrict(bits))))
 	return (*valueBigInt)(ret)
 }
 

@@ -211,7 +211,7 @@ func (r *Runtime) weakMapKeyRefs(key Value) *weakMapRefs {
 	if refs := r.getWeakMapRefs(key, true); refs != nil {
 		return refs
 	}
-	panic(r.NewTypeError("Invalid value used as weak map key: %s", nilSafe(key).String()))
+	panic(r.NewTypeError("Invalid value used as weak map key: %s", key.String()))
 }
 
 func (r *Runtime) needNew(name string) *Object {
@@ -245,15 +245,15 @@ func (r *Runtime) builtin_newWeakMap(args []Value, newTarget *Object) *Object {
 			if adder == r.global.weakMapAdder {
 				iter.iterate(func(item Value) {
 					itemObj := r.toObject(item)
-					k := itemObj.self.getIdx(i0, nil)
+					k := nilSafe(itemObj.self.getIdx(i0, nil))
 					v := nilSafe(itemObj.self.getIdx(i1, nil))
 					wmo.m.set(r.weakMapKeyRefs(k), v)
 				})
 			} else {
 				iter.iterate(func(item Value) {
 					itemObj := r.toObject(item)
-					k := itemObj.self.getIdx(i0, nil)
-					v := itemObj.self.getIdx(i1, nil)
+					k := nilSafe(itemObj.self.getIdx(i0, nil))
+					v := nilSafe(itemObj.self.getIdx(i1, nil))
 					adderFn(FunctionCall{This: o, Arguments: []Value{k, v}})
 				})
 			}

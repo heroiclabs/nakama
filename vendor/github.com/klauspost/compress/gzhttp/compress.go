@@ -18,6 +18,10 @@
 // Custom compression implementations can be provided via GzipImplementation
 // and ZstdImplementation options.
 //
+// Brotli has no built-in implementation, so this module does not depend on
+// one. Supply an encoder with BrotliImplementation and decoders with
+// BrotliRequestDecoder and TransportBrotliDecoder.
+//
 // For HTTP clients, the Transport function wraps an http.RoundTripper to
 // automatically request and decompress gzip/zstd responses:
 //
@@ -40,6 +44,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -90,7 +95,21 @@ const (
 	encodingNone encoding = iota
 	encodingGzip
 	encodingZstd
+	encodingBrotli
 )
+
+// token returns the content-coding name of e.
+func (e encoding) token() string {
+	switch e {
+	case encodingGzip:
+		return "gzip"
+	case encodingZstd:
+		return "zstd"
+	case encodingBrotli:
+		return "br"
+	}
+	return ""
+}
 
 // GzipResponseWriter provides an http.ResponseWriter interface, which gzips
 // bytes before writing them to the underlying response. This doesn't close the
@@ -108,6 +127,11 @@ type GzipResponseWriter struct {
 	zstdFactory writer.ZstdWriterFactory
 	zw          writer.ZstdWriter
 	zstdJitter  []byte // Jitter to write as skippable frame on Close
+
+	// Brotli support
+	brLevel   int
+	brFactory writer.BrotliWriterFactory
+	bw        writer.BrotliWriter
 
 	code        int  // Saves the WriteHeader value.
 	wroteHeader bool // A final status has been selected, even while buffering.
@@ -145,6 +169,9 @@ func (w *GzipResponseWriter) Write(b []byte) (int, error) {
 	}
 	if w.zw != nil {
 		return w.zw.Write(b)
+	}
+	if w.bw != nil {
+		return w.bw.Write(b)
 	}
 
 	// If we have already decided not to compress, immediately passthrough.
@@ -204,6 +231,10 @@ func (w *GzipResponseWriter) Write(b []byte) (int, error) {
 							if _, err := w.zw.Write(remain); err != nil {
 								return 0, err
 							}
+						} else if w.bw != nil {
+							if _, err := w.bw.Write(remain); err != nil {
+								return 0, err
+							}
 						}
 					}
 					return len(b), nil
@@ -245,6 +276,8 @@ func (w *GzipResponseWriter) startCompression(remain []byte) error {
 		w.Header().Set(contentEncoding, "gzip")
 	case encodingZstd:
 		w.Header().Set(contentEncoding, "zstd")
+	case encodingBrotli:
+		w.Header().Set(contentEncoding, "br")
 	default:
 		return w.startPlain()
 	}
@@ -282,6 +315,12 @@ func (w *GzipResponseWriter) startCompression(remain []byte) error {
 				suffix = strings.Replace(suffix, "gzip", "zstd", 1)
 			} else {
 				suffix += "-zstd"
+			}
+		case encodingBrotli:
+			if strings.Contains(suffix, "gzip") {
+				suffix = strings.Replace(suffix, "gzip", "br", 1)
+			} else {
+				suffix += "-br"
 			}
 		}
 		w.Header().Set(eTag, orig[:insertPoint]+suffix+orig[insertPoint:])
@@ -363,6 +402,8 @@ func (w *GzipResponseWriter) startCompression(remain []byte) error {
 			n, err = w.gw.Write(w.buf)
 		} else if w.zw != nil {
 			n, err = w.zw.Write(w.buf)
+		} else if w.bw != nil {
+			n, err = w.bw.Write(w.buf)
 		}
 
 		// This should never happen (per io.Writer docs), but if the write didn't
@@ -426,6 +467,8 @@ func (w *GzipResponseWriter) init() {
 		w.gw = w.gwFactory.New(w.ResponseWriter, w.level)
 	case encodingZstd:
 		w.zw = w.zstdFactory.New(w.ResponseWriter, w.zstdLevel)
+	case encodingBrotli:
+		w.bw = w.brFactory.New(w.ResponseWriter, w.brLevel)
 	}
 }
 
@@ -448,7 +491,7 @@ func (w *GzipResponseWriter) Close() error {
 	if w.ignore {
 		return nil
 	}
-	if w.gw == nil && w.zw == nil {
+	if w.gw == nil && w.zw == nil && w.bw == nil {
 		var (
 			ct = w.Header().Get(contentType)
 			ce = w.Header().Get(contentEncoding)
@@ -493,6 +536,11 @@ func (w *GzipResponseWriter) Close() error {
 		}
 		return err
 	}
+	if w.bw != nil {
+		err := w.bw.Close()
+		w.bw = nil
+		return err
+	}
 	return nil
 }
 
@@ -527,7 +575,7 @@ func (w *GzipResponseWriter) Flush() {
 // or the underlying http.ResponseWriter.
 // http.ResponseController uses it in preference to Flush.
 func (w *GzipResponseWriter) FlushError() error {
-	if w.gw == nil && w.zw == nil && !w.ignore {
+	if w.gw == nil && w.zw == nil && w.bw == nil && !w.ignore {
 		if len(w.buf) == 0 {
 			// Nothing written yet.
 			return nil
@@ -572,6 +620,11 @@ func (w *GzipResponseWriter) FlushError() error {
 	}
 	if w.zw != nil {
 		if err := w.zw.Flush(); err != nil {
+			return err
+		}
+	}
+	if w.bw != nil {
+		if err := w.bw.Flush(); err != nil {
 			return err
 		}
 	}
@@ -626,8 +679,11 @@ func NewWrapper(opts ...option) (func(http.Handler) http.HandlerFunc, error) {
 			Levels: zstdkp.Levels,
 			New:    zstdkp.NewWriter,
 		},
-		preferZstd:  true,
 		gzipEnabled: true,
+
+		brotliLevel: 4,
+
+		acceptRequestEncodings: EncodingGzip,
 	}
 
 	for _, o := range opts {
@@ -637,11 +693,12 @@ func NewWrapper(opts ...option) (func(http.Handler) http.HandlerFunc, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
+	order := c.encodingOrder()
 
 	return func(h http.Handler) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Add(vary, acceptEncoding)
-			if c.allowCompressedRequests && contentGzip(r) {
+			if enc := c.requestEncoding(r); enc != encodingNone {
 				if rest, _ := splitOuterCoding(joinFieldLines(r, contentEncoding)); rest != "" {
 					r.Header.Set(contentEncoding, rest)
 				} else {
@@ -650,10 +707,25 @@ func NewWrapper(opts ...option) (func(http.Handler) http.HandlerFunc, error) {
 				// The decoded length is unknown, as for a response Transport decodes.
 				r.Header.Del(contentLength)
 				r.ContentLength = -1
-				r.Body = &gzipReader{body: r.Body}
+				// net/http closes only the original body, so return the
+				// decoder to its pool when the handler returns.
+				switch enc {
+				case encodingGzip:
+					gz := &gzipReader{body: r.Body}
+					defer gz.closeDecoder()
+					r.Body = gz
+				case encodingZstd:
+					zr := &zstdReader{body: r.Body}
+					defer zr.closeDecoder()
+					r.Body = zr
+				case encodingBrotli:
+					br := &brotliReader{body: r.Body, newReader: c.brotliDecoder}
+					defer br.closeDecoder()
+					r.Body = br
+				}
 			}
 
-			enc := selectEncoding(r, c.gzipEnabled, c.zstdEnabled, c.preferZstd, c.acceptWildcards)
+			enc := selectEncoding(r, order, c.acceptWildcards)
 			if enc != encodingNone {
 				gw := grwPool.Get().(*GzipResponseWriter)
 				*gw = GzipResponseWriter{
@@ -663,6 +735,8 @@ func NewWrapper(opts ...option) (func(http.Handler) http.HandlerFunc, error) {
 					enc:               enc,
 					zstdLevel:         c.zstdLevel,
 					zstdFactory:       c.zstdWriter,
+					brLevel:           c.brotliLevel,
+					brFactory:         c.brotliWriter,
 					minSize:           c.minSize,
 					contentTypeFilter: c.contentTypes,
 					keepAcceptRanges:  c.keepAcceptRanges,
@@ -679,7 +753,8 @@ func NewWrapper(opts ...option) (func(http.Handler) http.HandlerFunc, error) {
 				}
 				defer func() {
 					gw.Close()
-					gw.ResponseWriter = nil
+					// Close may fail before closing gw.gw, gw.zw or gw.bw.
+					*gw = GzipResponseWriter{buf: gw.buf}
 					grwPool.Put(gw)
 				}()
 
@@ -741,15 +816,45 @@ type config struct {
 	randomJitter            string
 	sha256Jitter            bool
 	allowCompressedRequests bool
+	acceptRequestEncodings  Encoding
 
 	// Zstd support
 	zstdEnabled bool
 	zstdLevel   int
 	zstdWriter  writer.ZstdWriterFactory
-	preferZstd  bool
 	gzipEnabled bool
 
+	// Brotli support, enabled when brotliWriter.New is set.
+	brotliWriter  writer.BrotliWriterFactory
+	brotliLevel   int
+	brotliDecoder func(io.Reader) (io.ReadCloser, error)
+
+	preference      []Encoding // nil is defaultPreference
 	acceptWildcards bool
+}
+
+// defaultPreference is the order in which codings with equal qvalues are chosen.
+var defaultPreference = []Encoding{EncodingZstd, EncodingBrotli, EncodingGzip}
+
+// encodingOrder returns the enabled response codings in order of preference.
+func (c *config) encodingOrder() []encoding {
+	var order []encoding
+	var seen Encoding
+	for _, e := range append(slices.Clone(c.preference), defaultPreference...) {
+		if seen&e != 0 {
+			continue
+		}
+		seen |= e
+		switch {
+		case e == EncodingGzip && c.gzipEnabled:
+			order = append(order, encodingGzip)
+		case e == EncodingZstd && c.zstdEnabled:
+			order = append(order, encodingZstd)
+		case e == EncodingBrotli && c.brotliWriter.New != nil:
+			order = append(order, encodingBrotli)
+		}
+	}
+	return order
 }
 
 func (c *config) validate() error {
@@ -769,9 +874,29 @@ func (c *config) validate() error {
 		}
 	}
 
+	brotliEnabled := c.brotliWriter.New != nil
+	if brotliEnabled {
+		bMin, bMax := c.brotliWriter.Levels()
+		if c.brotliLevel < bMin || c.brotliLevel > bMax {
+			return fmt.Errorf("invalid brotli compression level requested: %d, valid range %d -> %d", c.brotliLevel, bMin, bMax)
+		}
+	}
+
 	// At least one encoding must be enabled
-	if !c.gzipEnabled && !c.zstdEnabled {
-		return errors.New("at least one compression encoding (gzip or zstd) must be enabled")
+	if !c.gzipEnabled && !c.zstdEnabled && !brotliEnabled {
+		return errors.New("at least one compression encoding (gzip, zstd or brotli) must be enabled")
+	}
+
+	if unknown := c.acceptRequestEncodings &^ EncodingAll; unknown != 0 {
+		return fmt.Errorf("unsupported request encodings: %#x", uint32(unknown))
+	}
+
+	var seen Encoding
+	for _, e := range c.preference {
+		if e == 0 || e&(e-1) != 0 || e&^EncodingAll != 0 || seen&e != 0 {
+			return fmt.Errorf("invalid encoding preference: %#x", uint32(e))
+		}
+		seen |= e
 	}
 
 	if c.minSize < 0 {
@@ -779,6 +904,10 @@ func (c *config) validate() error {
 	}
 	if len(c.randomJitter) >= math.MaxUint16 {
 		return fmt.Errorf("random jitter size exceeded")
+	}
+	// Padding a brotli stream needs a metadata block, which gzhttp does not write.
+	if len(c.randomJitter) > 0 && brotliEnabled {
+		return errors.New("random jitter is not supported with brotli")
 	}
 	if len(c.randomJitter) > 0 && c.gzipEnabled {
 		// Validate gzip writer supports headers (required for gzip jitter).
@@ -806,6 +935,38 @@ func MinSize(size int) option {
 func AllowCompressedRequests(b bool) option {
 	return func(c *config) {
 		c.allowCompressedRequests = b
+	}
+}
+
+// Encoding is a set of content codings.
+type Encoding uint32
+
+const (
+	EncodingGzip Encoding = 1 << iota
+	EncodingZstd
+	// EncodingBrotli is decoded only if BrotliRequestDecoder is set.
+	// A brotli request can hold about 16 MiB: a body of 4 bytes can make the
+	// decoder allocate a 16 MiB window on the handler's first Read, which
+	// http.MaxBytesReader does not prevent.
+	EncodingBrotli
+
+	// EncodingAll is all codings above. Keep it last.
+	EncodingAll Encoding = 1<<iota - 1
+)
+
+// AcceptRequestEncodings sets the codings that AllowCompressedRequests
+// decodes. Requests with other codings are passed on as they are.
+// EncodingAll also accepts codings added in later versions.
+// Brotli requests are decoded only if BrotliRequestDecoder is also set.
+//
+// A zstd request can hold about 8.3 MiB, against about 40 KiB for gzip.
+// The decoded size is not limited; wrap the body with http.MaxBytesReader
+// in the handler to limit it.
+//
+// Default: EncodingGzip. Use EncodingGzip | EncodingZstd to also decode zstd.
+func AcceptRequestEncodings(encodings Encoding) option {
+	return func(c *config) {
+		c.acceptRequestEncodings = encodings
 	}
 }
 
@@ -864,17 +1025,78 @@ func ZstdImplementation(zw writer.ZstdWriterFactory) option {
 // PreferZstd sets whether zstd is preferred when both gzip and zstd
 // have equal qvalues in Accept-Encoding.
 // Default is true (prefer zstd).
+// false is EncodingPreference(EncodingBrotli, EncodingGzip, EncodingZstd),
+// and true the default order. The last of PreferZstd and EncodingPreference wins.
 func PreferZstd(prefer bool) option {
 	return func(c *config) {
-		c.preferZstd = prefer
+		c.preference = nil
+		if !prefer {
+			c.preference = []Encoding{EncodingBrotli, EncodingGzip, EncodingZstd}
+		}
+	}
+}
+
+// EncodingPreference sets the order in which codings with equal qvalues in
+// Accept-Encoding are chosen. Each argument must be a single coding.
+// Codings not listed follow in the default order: zstd, brotli, gzip.
+// The last of PreferZstd and EncodingPreference wins.
+func EncodingPreference(order ...Encoding) option {
+	return func(c *config) {
+		c.preference = slices.Clone(order)
+	}
+}
+
+// BrotliImplementation enables brotli ("br") compression of responses with
+// the supplied encoder. Brotli is disabled by default, since this package
+// has no brotli encoder of its own. It cannot be combined with RandomJitter.
+//
+// For example, using github.com/andybalholm/brotli:
+//
+//	gzhttp.BrotliImplementation(writer.BrotliWriterFactory{
+//		Levels: func() (int, int) { return brotli.BestSpeed, brotli.BestCompression },
+//		New: func(w io.Writer, level int) writer.BrotliWriter {
+//			return brotli.NewWriterLevel(w, level)
+//		},
+//	})
+//
+// See the README for a version that pools encoders.
+// Use NewWriterLevel or NewWriterOptions; the writer NewWriterV2 returns
+// cannot Flush.
+func BrotliImplementation(bw writer.BrotliWriterFactory) option {
+	return func(c *config) {
+		c.brotliWriter = bw
+	}
+}
+
+// BrotliCompressionLevel sets the brotli compression level.
+// Default is 4.
+func BrotliCompressionLevel(level int) option {
+	return func(c *config) {
+		c.brotliLevel = level
+	}
+}
+
+// BrotliRequestDecoder sets the decoder for brotli request bodies.
+// They are decoded when AllowCompressedRequests is enabled and
+// AcceptRequestEncodings includes EncodingBrotli.
+// newReader must return a decoder reading r. Its Close releases the decoder
+// and must not close r; it is not called during a Read.
+// If newReader returns an error, the returned reader is not used.
+//
+// A brotli request of 4 bytes can make the decoder allocate 16 MiB,
+// the largest window brotli allows, on the handler's first Read.
+func BrotliRequestDecoder(newReader func(r io.Reader) (io.ReadCloser, error)) option {
+	return func(c *config) {
+		c.brotliDecoder = newReader
 	}
 }
 
 // AcceptWildcards sets whether a "*" entry in Accept-Encoding selects
-// gzip or zstd when the encoding is not listed by name.
+// a coding that is not listed by name.
 // RFC 9110 allows this, but many servers ignore "*", and clients that send
 // it often expect raw bytes, so it is disabled by default.
-// Use PreferZstd(false) to answer "*" with gzip rather than zstd.
+// Codings matched by "*" get its qvalue, and ties follow EncodingPreference,
+// so "*" alone selects zstd by default.
 func AcceptWildcards(b bool) option {
 	return func(c *config) {
 		c.acceptWildcards = b
@@ -1048,16 +1270,27 @@ func varyListsAcceptEncoding(h http.Header) bool {
 	return false
 }
 
-// contentGzip returns true if the outermost content coding of the request body is gzip.
-func contentGzip(r *http.Request) bool {
-	if r.Method == http.MethodHead || r.Body == nil {
-		return false
+// requestEncoding returns the coding to remove from the request body when
+// compressed requests are allowed: the outermost one if it is accepted.
+func (c *config) requestEncoding(r *http.Request) encoding {
+	if !c.allowCompressedRequests || r.Method == http.MethodHead || r.Body == nil {
+		return encodingNone
 	}
 	// Content-Encoding lists codings in the order they were applied, so only the
 	// last one is removable here.
 	_, outer := splitOuterCoding(joinFieldLines(r, contentEncoding))
 	coding, _, err := parseCoding(outer)
-	return err == nil && coding == "gzip"
+	switch {
+	case err != nil:
+		return encodingNone
+	case coding == "gzip" && c.acceptRequestEncodings&EncodingGzip != 0:
+		return encodingGzip
+	case coding == "zstd" && c.acceptRequestEncodings&EncodingZstd != 0:
+		return encodingZstd
+	case coding == "br" && c.acceptRequestEncodings&EncodingBrotli != 0 && c.brotliDecoder != nil:
+		return encodingBrotli
+	}
+	return encodingNone
 }
 
 // joinFieldLines returns the field lines for key as the single comma list they
@@ -1089,8 +1322,9 @@ func acceptsGzip(r *http.Request) bool {
 	return r.Method != http.MethodHead && parseEncodingGzip(joinFieldLines(r, acceptEncoding)) > 0
 }
 
-// selectEncoding determines the best encoding based on Accept-Encoding header.
-func selectEncoding(r *http.Request, gzipEnabled, zstdEnabled, preferZstd, acceptWildcards bool) encoding {
+// selectEncoding returns the coding of order with the highest qvalue in the
+// Accept-Encoding header, the earliest in order on ties.
+func selectEncoding(r *http.Request, order []encoding, acceptWildcards bool) encoding {
 	// Don't compress HEAD requests due to nginx bug.
 	if r.Method == http.MethodHead {
 		return encodingNone
@@ -1101,40 +1335,13 @@ func selectEncoding(r *http.Request, gzipEnabled, zstdEnabled, preferZstd, accep
 		return encodingNone
 	}
 
-	gzipQ := parseEncodingQValue(ae, "gzip", acceptWildcards)
-	zstdQ := parseEncodingQValue(ae, "zstd", acceptWildcards)
-
-	// Neither accepted
-	if (!gzipEnabled || gzipQ <= 0) && (!zstdEnabled || zstdQ <= 0) {
-		return encodingNone
-	}
-
-	// Only one available
-	if !zstdEnabled || zstdQ <= 0 {
-		if gzipEnabled && gzipQ > 0 {
-			return encodingGzip
+	best, bestQ := encodingNone, 0.0
+	for _, e := range order {
+		if q := parseEncodingQValue(ae, e.token(), acceptWildcards); q > bestQ {
+			best, bestQ = e, q
 		}
-		return encodingNone
 	}
-	if !gzipEnabled || gzipQ <= 0 {
-		if zstdEnabled && zstdQ > 0 {
-			return encodingZstd
-		}
-		return encodingNone
-	}
-
-	// Both available - compare qvalues
-	if zstdQ > gzipQ {
-		return encodingZstd
-	}
-	if gzipQ > zstdQ {
-		return encodingGzip
-	}
-	// Equal qvalues - use preference
-	if preferZstd {
-		return encodingZstd
-	}
-	return encodingGzip
+	return best
 }
 
 // parseEncodingQValue returns the qvalue for a specific encoding.

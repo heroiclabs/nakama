@@ -181,7 +181,7 @@ func (r *Runtime) newPromiseResolveThenableJob(p *Promise, thenable Value, then 
 		})
 		if ex != nil {
 			if fn, ok := reject.self.assertCallable(); ok {
-				fn(FunctionCall{Arguments: []Value{ex.val}})
+				fn(FunctionCall{This: _undefined, Arguments: []Value{nilSafe(ex.val)}})
 			}
 		}
 	}
@@ -259,11 +259,11 @@ func (r *Runtime) builtin_newPromise(args []Value, newTarget *Object) *Object {
 
 	resolve, reject := po.createResolvingFunctions()
 	ex := r.vm.try(func() {
-		executor(FunctionCall{Arguments: []Value{resolve, reject}})
+		executor(FunctionCall{This: _undefined, Arguments: []Value{nilSafe(resolve), nilSafe(reject)}})
 	})
 	if ex != nil {
 		if fn, ok := reject.self.assertCallable(); ok {
-			fn(FunctionCall{Arguments: []Value{ex.val}})
+			fn(FunctionCall{This: _undefined, Arguments: []Value{nilSafe(ex.val)}})
 		}
 	}
 	return po.val
@@ -364,7 +364,7 @@ func (r *Runtime) promiseProto_finally(call FunctionCall) Value {
 	} else {
 		thenFinally = r.newNativeFunc(func(call FunctionCall) Value {
 			value := call.Argument(0)
-			result := onFinallyFn(FunctionCall{})
+			result := onFinallyFn(FunctionCall{This: _undefined})
 			promise := r.promiseResolve(c, result)
 			valueThunk := r.newNativeFunc(func(call FunctionCall) Value {
 				return value
@@ -374,7 +374,7 @@ func (r *Runtime) promiseProto_finally(call FunctionCall) Value {
 
 		catchFinally = r.newNativeFunc(func(call FunctionCall) Value {
 			reason := call.Argument(0)
-			result := onFinallyFn(FunctionCall{})
+			result := onFinallyFn(FunctionCall{This: _undefined})
 			promise := r.promiseResolve(c, result)
 			thrower := r.newNativeFunc(func(call FunctionCall) Value {
 				panic(reason)
@@ -386,11 +386,11 @@ func (r *Runtime) promiseProto_finally(call FunctionCall) Value {
 }
 
 func (pcap *promiseCapability) resolve(result Value) {
-	pcap.promise.runtime.toCallable(pcap.resolveObj)(FunctionCall{Arguments: []Value{result}})
+	pcap.promise.runtime.toCallable(pcap.resolveObj)(FunctionCall{This: _undefined, Arguments: []Value{nilSafe(result)}})
 }
 
 func (pcap *promiseCapability) reject(reason Value) {
-	pcap.promise.runtime.toCallable(pcap.rejectObj)(FunctionCall{Arguments: []Value{reason}})
+	pcap.promise.runtime.toCallable(pcap.rejectObj)(FunctionCall{This: _undefined, Arguments: []Value{nilSafe(reason)}})
 }
 
 func (pcap *promiseCapability) try(f func()) bool {
@@ -414,7 +414,7 @@ func (r *Runtime) promise_all(call FunctionCall) Value {
 		iter.iterate(func(nextValue Value) {
 			index := len(values)
 			values = append(values, _undefined)
-			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nextValue}})
+			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nilSafe(nextValue)}})
 			alreadyCalled := false
 			onFulfilled := r.newNativeFunc(func(call FunctionCall) Value {
 				if alreadyCalled {
@@ -451,7 +451,7 @@ func (r *Runtime) promise_allSettled(call FunctionCall) Value {
 		iter.iterate(func(nextValue Value) {
 			index := len(values)
 			values = append(values, _undefined)
-			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nextValue}})
+			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nilSafe(nextValue)}})
 			alreadyCalled := false
 			reaction := func(status Value, valueKey unistring.String) *Object {
 				return r.newNativeFunc(func(call FunctionCall) Value {
@@ -495,7 +495,7 @@ func (r *Runtime) promise_any(call FunctionCall) Value {
 		iter.iterate(func(nextValue Value) {
 			index := len(errors)
 			errors = append(errors, _undefined)
-			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nextValue}})
+			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nilSafe(nextValue)}})
 			alreadyCalled := false
 			onRejected := r.newNativeFunc(func(call FunctionCall) Value {
 				if alreadyCalled {
@@ -529,7 +529,7 @@ func (r *Runtime) promise_race(call FunctionCall) Value {
 		promiseResolve := r.toCallable(c.self.getStr("resolve", nil))
 		iter := r.getIterator(call.Argument(0), nil)
 		iter.iterate(func(nextValue Value) {
-			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nextValue}})
+			nextPromise := promiseResolve(FunctionCall{This: c, Arguments: []Value{nilSafe(nextValue)}})
 			r.invoke(nextPromise, "then", pcap.resolveObj, pcap.rejectObj)
 		})
 	})
@@ -554,7 +554,7 @@ func (r *Runtime) promise_try(call FunctionCall) Value {
 	}
 	var result Value
 	if ex := r.vm.try(func() {
-		result = r.toCallable(call.Argument(0))(FunctionCall{This: _undefined, Arguments: args})
+		result = r.toCallable(call.Argument(0))(FunctionCall{This: _undefined, Arguments: nilSafeArgs(args)})
 	}); ex != nil {
 		pcap := r.newPromiseCapability(c)
 		pcap.reject(ex.val)

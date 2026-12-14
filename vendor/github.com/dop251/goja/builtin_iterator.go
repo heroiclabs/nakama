@@ -192,7 +192,7 @@ func (ir *iteratorRecord) closeOnThrow(f func()) {
 
 func (ir *iteratorRecord) callOrClose(f func(FunctionCall) Value, args ...Value) (ret Value) {
 	ir.closeOnThrow(func() {
-		ret = f(FunctionCall{This: _undefined, Arguments: args})
+		ret = nilSafe(f(FunctionCall{This: _undefined, Arguments: nilSafeArgs(args)}))
 	})
 	return
 }
