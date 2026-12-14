@@ -8625,11 +8625,12 @@ func (n *RuntimeLuaNakamaModule) purchaseStoreInputFromLuaTable(purchaseTable *l
 				in.PurchaseTime = time.Unix(purchaseTime, 0)
 			}
 		case "refund_time":
-			if v.Type() != lua.LTNumber {
-				conversionErr = errors.New("expects refund_time to be number")
+			refundTime := lua.LVAsNumber(v)
+			if refundTime < 0 {
+				conversionErr = errors.New("expects refund_time to be a non-negative number of UNIX seconds")
 				return
 			}
-			if refundTime := int64(lua.LVAsNumber(v)); refundTime > 0 {
+			if refundTime := int64(refundTime); refundTime > 0 {
 				in.RefundTime = time.Unix(refundTime, 0)
 			}
 		case "environment":
