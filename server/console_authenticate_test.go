@@ -68,7 +68,7 @@ VALUES ($1, $2, $3, $4, $5, true, $6, $7)`,
 			_, _ = db.ExecContext(ctx, "DELETE FROM console_user WHERE username = $1", username)
 		})
 
-		loginAttemptCache := NewLocalLoginAttemptCache(logger)
+		loginAttemptCache := NewLocalLoginAttemptCache(logger, testMaxTrackedIps)
 		t.Cleanup(loginAttemptCache.Stop)
 		server = &ConsoleServer{
 			logger:              logger,

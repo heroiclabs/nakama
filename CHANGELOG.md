@@ -4,10 +4,13 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+
+## [3.43.0] - 2026-12-14
 ### Added
 - Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.
 - New `socket.response_compression_min_bytes` config option for client API minimum response size before compression is attempted. Maximum 1048576 bytes.
 - New `console.response_compression_min_bytes` config option for console API minimum response size before compression is attempted. Maximum 1048576 bytes.
+- New `console.login_attempt_max_tracked_ips` config option for console API tracking login attempt failures by source IP. Default 100,000. 0 disables blocking by IP.
 - Add support for `zstd` compression method for responses from both the client and console APIs.
 - Introduce IAP Subscription Notification types for subscriptions in grace period and on hold for registered hooks.
 - New runtime function to store a batch of purchases without validating them against their store.

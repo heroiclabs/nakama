@@ -25,6 +25,8 @@ import (
 	"go.uber.org/zap/zaptest/observer"
 )
 
+const testMaxTrackedIps = 100_000
+
 func TestIpKey(t *testing.T) {
 	testCases := []struct {
 		name string
@@ -45,7 +47,7 @@ func TestIpKey(t *testing.T) {
 }
 
 func TestLoginAttemptCacheLocksIpv6Prefix(t *testing.T) {
-	cache := NewLocalLoginAttemptCache(logger)
+	cache := NewLocalLoginAttemptCache(logger, testMaxTrackedIps)
 	defer cache.Stop()
 
 	// A different address within the same /64 for every failed attempt.
@@ -61,14 +63,14 @@ func TestLoginAttemptCacheLocksIpv6Prefix(t *testing.T) {
 
 func TestLoginAttemptCacheTrackedIpLimit(t *testing.T) {
 	core, logs := observer.New(zap.WarnLevel)
-	cache := NewLocalLoginAttemptCache(zap.New(core)).(*LocalLoginAttemptCache)
+	cache := NewLocalLoginAttemptCache(zap.New(core), testMaxTrackedIps).(*LocalLoginAttemptCache)
 	defer cache.Stop()
 
 	const trackedIp = "198.51.100.1"
 	// fill tracks placeholder entries until the cache is at its limit.
 	fill := func(prefix string) {
 		cache.Lock()
-		for i := 0; len(cache.ipCache) < maxTrackedIps; i++ {
+		for i := 0; len(cache.ipCache) < testMaxTrackedIps; i++ {
 			cache.ipCache[fmt.Sprintf("%s-%d", prefix, i)] = &lockoutStatus{}
 		}
 		cache.Unlock()
@@ -87,7 +89,7 @@ func TestLoginAttemptCacheTrackedIpLimit(t *testing.T) {
 		size := len(cache.ipCache)
 		_, tracked := cache.ipCache["203.0.113.9"]
 		cache.RUnlock()
-		assert.Equal(t, maxTrackedIps, size, "cache size")
+		assert.Equal(t, testMaxTrackedIps, size, "cache size")
 		assert.False(t, tracked, "new address tracked")
 		assert.True(t, cache.Allow("", "203.0.113.9"))
 		assert.Equal(t, 1, logs.Len(), "limit warnings")
@@ -121,7 +123,7 @@ func TestLoginAttemptCacheRememberedIps(t *testing.T) {
 	// newLockedCache returns a cache where the account has logged in from knownIp before, and is now locked by failures
 	// from attackerIp.
 	newLockedCache := func(t *testing.T) *LocalLoginAttemptCache {
-		cache := NewLocalLoginAttemptCache(logger).(*LocalLoginAttemptCache)
+		cache := NewLocalLoginAttemptCache(logger, testMaxTrackedIps).(*LocalLoginAttemptCache)
 		t.Cleanup(cache.Stop)
 		cache.Reset(account, knownIp)
 		var until time.Time
@@ -178,7 +180,7 @@ func TestLoginAttemptCacheRememberedIps(t *testing.T) {
 	})
 
 	t.Run("the least recently used address is replaced once the limit is reached", func(t *testing.T) {
-		cache := NewLocalLoginAttemptCache(logger).(*LocalLoginAttemptCache)
+		cache := NewLocalLoginAttemptCache(logger, testMaxTrackedIps).(*LocalLoginAttemptCache)
 		t.Cleanup(cache.Stop)
 		addresses := make([]string, maxKnownIpsPerAccount)
 		for i := range addresses {
@@ -202,7 +204,7 @@ func TestLoginAttemptCacheRememberedIps(t *testing.T) {
 
 // newLoginAttemptCacheWithClock returns a cache whose clock only moves when advance is called.
 func newLoginAttemptCacheWithClock(t *testing.T) (cache *LocalLoginAttemptCache, start time.Time, advance func(time.Duration)) {
-	cache = NewLocalLoginAttemptCache(logger).(*LocalLoginAttemptCache)
+	cache = NewLocalLoginAttemptCache(logger, testMaxTrackedIps).(*LocalLoginAttemptCache)
 	t.Cleanup(cache.Stop)
 	start = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := start

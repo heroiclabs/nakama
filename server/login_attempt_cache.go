@@ -35,10 +35,6 @@ const (
 	maxAttemptsIp   = 10
 	lockoutPeriodIp = time.Minute * 10
 
-	// Maximum number of client IPs tracked at once. Beyond this, new addresses are not tracked until existing
-	// entries expire, which bounds memory during attacks from many addresses. ~50MB of RAM per 100,000 tracked IPs.
-	maxTrackedIps = 100_000
-
 	// Maximum number of addresses remembered per account as having logged in successfully. Recording another
 	// replaces the one used least recently.
 	maxKnownIpsPerAccount = 1_000
@@ -99,6 +95,10 @@ type LocalLoginAttemptCache struct {
 	// Clock used for attempts and lockouts. Always time.Now outside of tests.
 	now func() time.Time
 
+	// Maximum number of client IPs tracked at once. Beyond this, new addresses are not tracked until existing
+	// entries expire, which bounds memory during attacks from many addresses. ~50MB of RAM per 100,000 tracked IPs.
+	maxTrackedIps int
+
 	accountCache  map[string]*lockoutStatus
 	ipCache       map[string]*lockoutStatus
 	ipLimitWarned bool
@@ -106,13 +106,15 @@ type LocalLoginAttemptCache struct {
 	knownIpCache map[string]*knownIps
 }
 
-func NewLocalLoginAttemptCache(logger *zap.Logger) LoginAttemptCache {
+func NewLocalLoginAttemptCache(logger *zap.Logger, maxTrackedIps int) LoginAttemptCache {
 	ctx, ctxCancelFn := context.WithCancel(context.Background())
 
 	c := &LocalLoginAttemptCache{
 		accountCache: make(map[string]*lockoutStatus),
 		ipCache:      make(map[string]*lockoutStatus),
 		knownIpCache: make(map[string]*knownIps),
+
+		maxTrackedIps: maxTrackedIps,
 
 		ctx:         ctx,
 		ctxCancelFn: ctxCancelFn,
@@ -282,16 +284,16 @@ func (c *LocalLoginAttemptCache) Add(account, ip string) (accountLockedUntil, ip
 			accountLockedUntil = status.lockedUntil
 		}
 	}
-	if ip != "" {
+	if ip != "" && c.maxTrackedIps > 0 {
 		key := ipKey(ip)
 		status, found := c.ipCache[key]
 		if !found {
-			if len(c.ipCache) >= maxTrackedIps {
+			if len(c.ipCache) >= c.maxTrackedIps {
 				// At capacity: leave new addresses untracked rather than grow without bound. The account
 				// lockout still applies to their attempts.
 				if !c.ipLimitWarned {
 					c.ipLimitWarned = true
-					c.logger.Warn("Login attempt cache is tracking the maximum number of client IPs, new IPs are not subject to IP lockout until existing entries expire.", zap.Int("max_tracked_ips", maxTrackedIps))
+					c.logger.Warn("Login attempt cache is tracking the maximum number of client IPs, new IPs are not subject to IP lockout until existing entries expire.", zap.Int("max_tracked_ips", c.maxTrackedIps))
 				}
 				return accountLockedUntil, ipLockedUntil
 			}
