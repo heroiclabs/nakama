@@ -57,9 +57,7 @@ func newLocalGatewayClientConn(logger *zap.Logger, serviceDesc grpc.ServiceDesc,
 }
 
 func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args any, reply any, opts ...grpc.CallOption) (err error) {
-	req := args.(proto.Message)
-	recvBytes := int64(proto.Size(req))
-	var sentBytes int64
+	var recvBytes, sentBytes int64
 
 	if c.metricsFn != nil {
 		start := time.Now()
@@ -79,6 +77,20 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 		}
 	}()
 
+	if err = ctx.Err(); err != nil {
+		// A gRPC client fails a call whose context has already ended without sending it.
+		err = status.FromContextError(err).Err()
+		return err
+	}
+
+	// Encode the request as a gRPC client would. This also rejects strings that are not valid UTF-8, which the gateway
+	// does not check in URL path and query parameters, before any interceptor or handler sees them.
+	reqBytes, err := proto.Marshal(args.(proto.Message))
+	if err != nil {
+		err = status.Errorf(codes.Internal, "grpc: error while marshaling: %v", err)
+		return err
+	}
+	recvBytes = int64(len(reqBytes))
 	if recvBytes > int64(c.maxRequestMessageSize) {
 		err = status.Errorf(codes.ResourceExhausted, "grpc: received message larger than max (%d vs. %d)", recvBytes, c.maxRequestMessageSize)
 		return err
@@ -96,10 +108,8 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 	ctx = incomingContextFromOutgoing(ctx)
 	ctx = grpc.NewContextWithServerTransportStream(ctx, &stream)
 
-	// Generated handlers decode into a newly allocated message, so merging is a copy.
 	resp, err := methodDesc.Handler(c.server, ctx, func(v any) error {
-		proto.Merge(v.(proto.Message), req)
-		return nil
+		return proto.Unmarshal(reqBytes, v.(proto.Message))
 	}, c.interceptor)
 
 	// GRPC handlers (in general) can call `grpc.SetHeader(ctx, md)`
@@ -107,11 +117,14 @@ func (c *localGatewayClientConn) Invoke(ctx context.Context, method string, args
 	// Here we fill pointers passed to us by `grpc-gateway` so that
 	// it knows if gRPC side want to set headers in the response.
 	populateGatewayCallOptions(opts, &stream)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		// Once the context has ended a gRPC client reports the deadline or cancellation itself, whatever the handler
+		// returns, including a result from a handler that ignored the context.
+		err = status.FromContextError(ctxErr).Err()
+		return err
+	}
 	if err != nil {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			// Report the deadline or cancellation itself, as a gRPC server would, not the error it caused.
-			err = status.FromContextError(ctxErr).Err()
-		} else if _, ok := status.FromError(err); !ok {
+		if _, ok := status.FromError(err); !ok {
 			err = status.FromContextError(err).Err()
 		}
 		return err

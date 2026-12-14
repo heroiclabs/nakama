@@ -245,11 +245,10 @@ func (si *LocalStorageIndex) Delete(ctx context.Context, objects StorageOpDelete
 }
 
 type indexListCursor struct {
-	Query  string
-	Offset int
-	Limit  int
-	Order  []string
-	After  [][]byte
+	Query string
+	Limit int
+	Order []string
+	After [][]byte
 }
 
 func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, indexName, query string, limit int, order []string, cursor string) (*api.StorageObjects, string, error) {
@@ -333,7 +332,8 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 	if idxCursor != nil {
 		switch len(idxCursor.After) {
 		case 0:
-			searchReq.SetFrom(idxCursor.Offset)
+			// Offset-based cursor from an earlier version; its positions do not map onto the current sort order.
+			return nil, "", fmt.Errorf("%w cursor: unsupported cursor format, restart listing from the first page", ErrBadInput)
 		case len(sortOrder):
 			searchReq.After(idxCursor.After)
 		default:
@@ -364,16 +364,11 @@ func (si *LocalStorageIndex) List(ctx context.Context, callerID uuid.UUID, index
 	var newCursor string
 	if len(indexResults) > limit {
 		indexResults = indexResults[:len(indexResults)-1]
-		offset := 0
-		if idxCursor != nil {
-			offset = idxCursor.Offset
-		}
 		newIdxCursor := &indexListCursor{
-			Query:  query,
-			Offset: offset + limit,
-			Limit:  limit,
-			Order:  order,
-			After:  indexResults[limit-1].SortValue,
+			Query: query,
+			Limit: limit,
+			Order: order,
+			After: indexResults[limit-1].SortValue,
 		}
 		cursorBuf := new(bytes.Buffer)
 		if err := gob.NewEncoder(cursorBuf).Encode(newIdxCursor); err != nil {
