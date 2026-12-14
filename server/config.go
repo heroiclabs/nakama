@@ -204,6 +204,9 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	if c.GetConsole().SigningKey == "" {
 		logger.Fatal("Console signing key must be set", zap.String("param", "console.signing_key"))
 	}
+	if c.GetConsole().LoginAttemptMaxTrackedIps < 0 {
+		logger.Fatal("Login attempt maximum tracked IPs must be >= 0", zap.Int("console.login_attempt_max_tracked_ips", c.GetConsole().LoginAttemptMaxTrackedIps))
+	}
 	if c.GetConsole().ResponseCompressionMinBytes < 0 {
 		logger.Fatal("Response compression minimum bytes must be >= 0", zap.Int("console.response_compression_min_bytes", c.GetConsole().ResponseCompressionMinBytes))
 	}
@@ -1288,6 +1291,7 @@ type ConsoleConfig struct {
 	ResponseCompressionMinBytes int        `yaml:"response_compression_min_bytes" json:"response_compression_min_bytes" usage:"Minimum response size to compress, if the requester supports compression. Responses under this size are not compressed. Default 512 bytes, maximum 1048576 bytes."`
 	MFA                         *MFAConfig `yaml:"mfa" json:"mfa" usage:"MFA settings."`
 	DisableDisplayNameSearch    bool       `yaml:"disable_display_name_search" json:"disable_display_name_search" usage:"When enabled, console account searches no longer match by display name. Disables the display name lookup entirely. Default false."`
+	LoginAttemptMaxTrackedIps   int        `yaml:"login_attempt_max_tracked_ips" json:"login_attempt_max_tracked_ips" usage:"Maximum number of IP addresses to track for login attempt lockouts. 0 disables blocking by IP. Default 100,000."`
 }
 
 func (cfg *ConsoleConfig) Clone() *ConsoleConfig {
@@ -1318,6 +1322,7 @@ func NewConsoleConfig() *ConsoleConfig {
 		SigningKey:                  "defaultsigningkey",
 		ResponseCompressionMinBytes: 512,
 		MFA:                         NewMFAConfig(),
+		LoginAttemptMaxTrackedIps:   100_000,
 	}
 }
 

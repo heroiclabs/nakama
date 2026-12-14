@@ -103,8 +103,8 @@ github.com/gorilla/mux v1.8.1/go.mod h1:AKf9I4AEqPTmMytcMc0KkNouC66V3BtZ4qD5fmWS
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0 h1:vzlTzzi4tHLa/JQdIE5LeXw6SEX5EVVhq/VPqKHnKOk=
 github.com/grpc-ecosystem/grpc-gateway/v2 v2.34.0/go.mod h1:FHXQZnW5pA0txiMr3jApv9uNJzZ+7mYZd+u+PPenCFU=
 github.com/hashicorp/hcl v1.0.0/go.mod h1:E5yfLk+7swimpb2L/Alb/PJmXilQ/rhwaUYs4T20WEQ=
-github.com/heroiclabs/nakama-common v1.49.1-0.20261214112039-d225c2b68760 h1:1fYEiwqZ0E9HSOz5EufGvT7hs4vpR2Ge5Kbv3mtvjTs=
-github.com/heroiclabs/nakama-common v1.49.1-0.20261214112039-d225c2b68760/go.mod h1:UVj7IzTJyDk48o7wKbJXQOTfxQJngsbg6sY/ekCRzs8=
+github.com/heroiclabs/nakama-common v1.50.0 h1:ydon/oIkbTUKCmzLq6FUvt5LMX4CtHU38vyByF3LHDQ=
+github.com/heroiclabs/nakama-common v1.50.0/go.mod h1:nwrbgSlglIFcXRDc8BB7pmd2jm2+5oJwG0BCgn47vaI=
 github.com/heroiclabs/sql-migrate v0.0.0-20260723131912-797198e52567 h1:rfePJ8WxawwBGbffqcI+8r7mSnPmj4OkYphn5cGyo6o=
 github.com/heroiclabs/sql-migrate v0.0.0-20260723131912-797198e52567/go.mod h1:uwcmopkVQIfb/JQqul5zmGI9ounclRC08j9S9lLcpRQ=
 github.com/inconshreveable/mousetrap v1.0.0/go.mod h1:PxqpIevigyE2G7u3NXJIT2ANytuPF1OarO4DADm73n8=
