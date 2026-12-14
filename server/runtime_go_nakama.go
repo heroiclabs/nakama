@@ -4714,6 +4714,16 @@ func (n *RuntimeGoNakamaModule) PurchaseValidate(ctx context.Context, provider, 
 	return ValidatePurchase(ctx, n.logger, n.db, n.iapProviderRegistry, uid, "", provider, payload, providerOverrides, persist)
 }
 
+// @group purchases
+// @summary Stores a batch of purchases without validating them against their store. Use it for purchases validated by other means, such as an external service or a migration. The batch is stored in a single operation, and an invalid purchase fails the whole batch.
+// @param ctx(type=context.Context) The context object represents information about the server and requester.
+// @param purchases(type=[]*runtime.PurchaseStoreInput) The purchases to store, with unique transaction IDs. Store is a built-in store or the code of a registered IAP provider.
+// @return purchases([]*api.ValidatedPurchase) The stored purchases, in input order. A purchase whose transaction ID was already stored is returned as stored with a seenBefore flag, only its refund time is updated.
+// @return error(error) An optional error value if an error occurred.
+func (n *RuntimeGoNakamaModule) PurchasesStore(ctx context.Context, purchases []*runtime.PurchaseStoreInput) ([]*api.ValidatedPurchase, error) {
+	return StorePurchases(ctx, n.logger, n.db, n.iapProviderRegistry, purchases)
+}
+
 // @group subscriptions
 // @summary Validates and stores a subscription with a registered IAP provider.
 // @param ctx(type=context.Context) The context object represents information about the server and requester.

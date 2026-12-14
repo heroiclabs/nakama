@@ -273,6 +273,7 @@ func (n *RuntimeJavascriptNakamaModule) mappings(r *goja.Runtime) map[string]fun
 		"purchaseValidateSamsung":              n.purchaseValidateSamsung(r),
 		"purchaseGetByTransactionId":           n.purchaseGetByTransactionId(r),
 		"purchasesList":                        n.purchasesList(r),
+		"purchasesStore":                       n.purchasesStore(r),
 		"subscriptionValidateApple":            n.subscriptionValidateApple(r),
 		"subscriptionValidateGoogle":           n.subscriptionValidateGoogle(r),
 		"subscriptionGetByProductId":           n.subscriptionGetByProductId(r),
@@ -6756,6 +6757,44 @@ func (n *RuntimeJavascriptNakamaModule) purchaseGetByTransactionId(r *goja.Runti
 }
 
 // @group purchases
+// @summary Stores a batch of purchases without validating them against their store. Use it for purchases validated by other means, such as an external service or a migration. The batch is stored in a single operation, and an invalid purchase fails the whole batch.
+// @param purchases(type=nkruntime.PurchaseStoreInput[]) The purchases to store, with unique transaction IDs. Each has userId, transactionId, productId, store (a built-in store name, a registered IAP provider name or a store code), purchaseTime (UNIX seconds), and optionally refundTime (UNIX seconds) and environment (UNKNOWN, SANDBOX or PRODUCTION).
+// @return purchases(nkruntime.ValidatedPurchase[]) The stored purchases, in input order. A purchase whose transaction ID was already stored is returned as stored with a seenBefore flag, only its refund time is updated.
+// @return error(error) An optional error value if an error occurred.
+func (n *RuntimeJavascriptNakamaModule) purchasesStore(r *goja.Runtime) func(goja.FunctionCall) goja.Value {
+	return func(f goja.FunctionCall) goja.Value {
+		purchasesArr, ok := f.Argument(0).Export().([]any)
+		if !ok {
+			panic(r.NewTypeError("expects an array of purchase objects"))
+		}
+		if len(purchasesArr) == 0 {
+			panic(r.NewTypeError("expects at least one purchase"))
+		}
+
+		ins := make([]*runtime.PurchaseStoreInput, 0, len(purchasesArr))
+		for i, p := range purchasesArr {
+			purchaseObj, ok := p.(map[string]any)
+			if !ok {
+				panic(r.NewTypeError(fmt.Sprintf("purchase %d: expects a purchase object", i)))
+			}
+			ins = append(ins, n.purchaseStoreInputFromJsObject(r, purchaseObj))
+		}
+
+		purchases, err := StorePurchases(n.ctx, n.logger, n.db, n.iapProviderRegistry, ins)
+		if err != nil {
+			panic(r.NewGoError(fmt.Errorf("error storing purchases: %s", err.Error())))
+		}
+
+		results := make([]any, 0, len(purchases))
+		for _, purchase := range purchases {
+			results = append(results, validatedPurchaseToJsObject(purchase))
+		}
+
+		return r.ToValue(results)
+	}
+}
+
+// @group purchases
 // @summary List stored validated purchase receipts.
 // @param userID(type=string, optional=true) Filter by user ID. Can be an empty string to list purchases for all users.
 // @param limit(type=number, optional=true, default=100) Limit number of records retrieved.
@@ -10692,4 +10731,71 @@ func exportToSlice[S ~[]E, E any](v goja.Value) (S, error) {
 	}
 
 	return results, nil
+}
+
+func (n *RuntimeJavascriptNakamaModule) purchaseStoreInputFromJsObject(r *goja.Runtime, purchaseObj map[string]any) *runtime.PurchaseStoreInput {
+	in := &runtime.PurchaseStoreInput{}
+
+	userID, ok := purchaseObj["userId"].(string)
+	if !ok || userID == "" {
+		panic(r.NewTypeError("expects 'userId' value to be a non-empty string"))
+	}
+	in.UserId = userID
+
+	transactionID, ok := purchaseObj["transactionId"].(string)
+	if !ok || transactionID == "" {
+		panic(r.NewTypeError("expects 'transactionId' value to be a non-empty string"))
+	}
+	in.TransactionId = transactionID
+
+	productID, ok := purchaseObj["productId"].(string)
+	if !ok || productID == "" {
+		panic(r.NewTypeError("expects 'productId' value to be a non-empty string"))
+	}
+	in.ProductId = productID
+
+	switch store := purchaseObj["store"].(type) {
+	case string:
+		if code, found := api.StoreProvider_value[store]; found {
+			in.Store = api.StoreProvider(code)
+		} else if provider := n.iapProviderRegistry.Get(store); provider != nil {
+			in.Store = api.StoreProvider(provider.storeCode)
+		} else {
+			panic(r.NewTypeError(fmt.Sprintf("expects 'store' value to be a built-in store or a registered IAP provider name: %q", store)))
+		}
+	case int64:
+		in.Store = api.StoreProvider(store)
+	default:
+		panic(r.NewTypeError("expects 'store' value to be a string or a number"))
+	}
+
+	purchaseTime, ok := purchaseObj["purchaseTime"].(int64)
+	if !ok || purchaseTime <= 0 {
+		panic(r.NewTypeError("expects 'purchaseTime' value to be a positive number of UNIX seconds"))
+	}
+	in.PurchaseTime = time.Unix(purchaseTime, 0)
+
+	if _, ok := purchaseObj["refundTime"]; ok {
+		refundTime, ok := purchaseObj["refundTime"].(int64)
+		if !ok || refundTime < 0 {
+			panic(r.NewTypeError("expects 'refundTime' value to be a number of UNIX seconds"))
+		}
+		if refundTime > 0 {
+			in.RefundTime = time.Unix(refundTime, 0)
+		}
+	}
+
+	if _, ok := purchaseObj["environment"]; ok {
+		environment, ok := purchaseObj["environment"].(string)
+		if !ok {
+			panic(r.NewTypeError("expects 'environment' value to be a string"))
+		}
+		code, found := api.StoreEnvironment_value[strings.ToUpper(environment)]
+		if !found {
+			panic(r.NewTypeError("expects 'environment' value to be UNKNOWN, SANDBOX or PRODUCTION"))
+		}
+		in.Environment = api.StoreEnvironment(code)
+	}
+
+	return in
 }

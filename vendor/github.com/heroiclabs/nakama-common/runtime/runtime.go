@@ -1210,6 +1210,23 @@ type IAPProviderPurchase struct {
 	RawResponse   string
 }
 
+/*
+PurchaseStoreInput is a purchase stored through NakamaModule.PurchasesStore without being validated against its store.
+
+Store holds a built-in api.StoreProvider value or the code of a registered IAP provider. The fields the server sets on
+storage (create and update times, seen before, provider name and provider response) are not part of the input, they are
+populated in the returned api.ValidatedPurchase.
+*/
+type PurchaseStoreInput struct {
+	UserId        string
+	TransactionId string
+	ProductId     string
+	Store         api.StoreProvider
+	PurchaseTime  time.Time
+	RefundTime    time.Time
+	Environment   api.StoreEnvironment
+}
+
 type IAPProviderSubscription struct {
 	OriginalTransactionId string
 	ProductId             string
@@ -1339,6 +1356,7 @@ type NakamaModule interface {
 	PurchasesList(ctx context.Context, userID string, limit int, cursor string) (*api.PurchaseList, error)
 	PurchaseGetByTransactionId(ctx context.Context, transactionID string) (*api.ValidatedPurchase, error)
 	PurchaseValidate(ctx context.Context, provider, userID string, payload map[string]any, persist bool, overrides ...map[string]any) (*api.ValidateIAPPurchaseResponse, error)
+	PurchasesStore(ctx context.Context, purchases []*PurchaseStoreInput) ([]*api.ValidatedPurchase, error)
 
 	SubscriptionValidateApple(ctx context.Context, userID, receipt string, persist bool, passwordOverride ...string) (*api.ValidateSubscriptionResponse, error)
 	SubscriptionValidateGoogle(ctx context.Context, userID, receipt string, persist bool, overrides ...struct {
