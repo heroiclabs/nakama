@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -156,7 +157,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 	apigrpc.RegisterNakamaServer(grpcServer, s)
 	startupLogger.Info("Starting API server for gRPC requests", zap.Int("port", config.GetSocket().Port-1))
 	go func() {
-		listener, err := net.Listen("tcp", fmt.Sprintf("%v:%d", config.GetSocket().Address, config.GetSocket().Port-1))
+		listener, err := net.Listen("tcp", listenAddress(config.GetSocket().Address, config.GetSocket().Port-1))
 		if err != nil {
 			startupLogger.Fatal("API server listener failed to start", zap.Error(err))
 		}
@@ -284,7 +285,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 
 	startupLogger.Info("Starting API server gateway for HTTP requests", zap.Int("port", config.GetSocket().Port))
 	go func() {
-		listener, err := net.Listen(config.GetSocket().Protocol, fmt.Sprintf("%v:%d", config.GetSocket().Address, config.GetSocket().Port))
+		listener, err := net.Listen(config.GetSocket().Protocol, listenAddress(config.GetSocket().Address, config.GetSocket().Port))
 		if err != nil {
 			startupLogger.Fatal("API server gateway listener failed to start", zap.Error(err))
 		}
@@ -310,6 +311,10 @@ func (s *ApiServer) Stop() {
 	}
 	// 2. Stop GRPC server. This also closes the underlying listener.
 	s.grpcServer.GracefulStop()
+}
+
+func listenAddress(address string, port int) string {
+	return net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(address, "["), "]"), strconv.Itoa(port))
 }
 
 // newGatewayCompressionHandler compresses responses sent by the gateway and decompresses requests received by it,

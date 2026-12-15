@@ -62,8 +62,8 @@ type RuntimeGoMatchCore struct {
 func NewRuntimeGoMatchCore(logger *zap.Logger, module string, matchRegistry MatchRegistry, router MessageRouter, id uuid.UUID, node, version string, stopped *atomic.Bool, db *sql.DB, env map[string]string, nk runtime.NakamaModule, match runtime.Match) (RuntimeMatchCore, error) {
 	ctx, ctxCancelFn := context.WithCancel(context.Background())
 	ctx = NewRuntimeGoContext(ctx, node, version, env, RuntimeExecutionModeMatch, nil, nil, "", 0, "", "", nil, "", "", "", "")
-	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_MATCH_ID, fmt.Sprintf("%v.%v", id.String(), node)) //nolint:staticcheck
-	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_MATCH_NODE, node)                                  //nolint:staticcheck
+	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_MATCH_ID, nodeQualifiedID(id, node)) //nolint:staticcheck
+	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_MATCH_NODE, node)                    //nolint:staticcheck
 
 	return &RuntimeGoMatchCore{
 		logger:        logger,
@@ -79,7 +79,7 @@ func NewRuntimeGoMatchCore(logger *zap.Logger, module string, matchRegistry Matc
 		id:         id,
 		node:       node,
 		stopped:    stopped,
-		idStr:      fmt.Sprintf("%v.%v", id.String(), node),
+		idStr:      nodeQualifiedID(id, node),
 		module:     module,
 		createTime: time.Now().UTC().UnixNano() / int64(time.Millisecond),
 		stream: PresenceStream{

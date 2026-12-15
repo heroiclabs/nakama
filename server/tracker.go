@@ -16,7 +16,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"slices"
 	"sync"
 	syncAtomic "sync/atomic"
@@ -1107,13 +1106,13 @@ func (t *LocalTracker) processEvent(e *PresenceEvent) {
 			fallthrough
 		case StreamModeMatchAuthoritative:
 			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_MatchPresenceEvent{MatchPresenceEvent: &rtapi.MatchPresenceEvent{
-				MatchId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+				MatchId: nodeQualifiedID(stream.Subject, stream.Label),
 				Joins:   joins,
 				Leaves:  leaves,
 			}}}
 		case StreamModeParty:
 			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_PartyPresenceEvent{PartyPresenceEvent: &rtapi.PartyPresenceEvent{
-				PartyId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+				PartyId: nodeQualifiedID(stream.Subject, stream.Label),
 				Joins:   joins,
 				Leaves:  leaves,
 			}}}
@@ -1241,13 +1240,13 @@ func (t *LocalTracker) processEvent(e *PresenceEvent) {
 			fallthrough
 		case StreamModeMatchAuthoritative:
 			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_MatchPresenceEvent{MatchPresenceEvent: &rtapi.MatchPresenceEvent{
-				MatchId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+				MatchId: nodeQualifiedID(stream.Subject, stream.Label),
 				// No joins.
 				Leaves: leaves,
 			}}}
 		case StreamModeParty:
 			envelope = &rtapi.Envelope{Message: &rtapi.Envelope_PartyPresenceEvent{PartyPresenceEvent: &rtapi.PartyPresenceEvent{
-				PartyId: fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+				PartyId: nodeQualifiedID(stream.Subject, stream.Label),
 				// No joins.
 				Leaves: leaves,
 			}}}

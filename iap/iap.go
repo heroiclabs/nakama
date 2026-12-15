@@ -993,8 +993,7 @@ func ValidateAppleJwsSignature(receipt string) error {
 		return fmt.Errorf("failed to parse leaf certificate public key")
 	}
 
-	signingInput := []byte(fmt.Sprintf("%s.%s", header, payload))
-	hash := sha256.Sum256(signingInput)
+	hash := sha256.Sum256([]byte(header + "." + payload))
 
 	sigBytes, err := base64.RawURLEncoding.DecodeString(signature)
 	if err != nil {

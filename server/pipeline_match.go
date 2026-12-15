@@ -77,7 +77,7 @@ func (p *Pipeline) matchCreate(ctx context.Context, logger *zap.Logger, session 
 	}
 
 	out := &rtapi.Envelope{Cid: envelope.Cid, Message: &rtapi.Envelope_Match{Match: &rtapi.Match{
-		MatchId:       fmt.Sprintf("%v.", matchID.String()),
+		MatchId:       nodeQualifiedID(matchID, ""),
 		Authoritative: false,
 		// No label.
 		Size:      size,

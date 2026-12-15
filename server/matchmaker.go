@@ -16,7 +16,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"math/big"
 	"sort"
@@ -565,7 +564,7 @@ func (m *LocalMatchmaker) Process() {
 				if !isMatchID {
 					// If there was no callback or it didn't return a valid match ID always return at least a token.
 					token := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-						"mid": fmt.Sprintf("%v.", uuid.Must(uuid.NewV4()).String()),
+						"mid": nodeQualifiedID(uuid.Must(uuid.NewV4()), ""),
 						"exp": time.Now().UTC().Add(30 * time.Second).Unix(),
 					})
 					tokenOrMatchID, _ = token.SignedString([]byte(m.config.GetSession().EncryptionKey))

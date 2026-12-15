@@ -105,7 +105,7 @@ func NewRuntimeLuaMatchCore(logger *zap.Logger, module string, db *sql.DB, proto
 	ctx.RawSetString(__RUNTIME_LUA_CTX_ENV, RuntimeLuaConvertMapString(vm, config.GetRuntime().Environment))
 	ctx.RawSetString(__RUNTIME_LUA_CTX_MODE, lua.LString(RuntimeExecutionModeMatch.String()))
 	ctx.RawSetString(__RUNTIME_LUA_CTX_NODE, lua.LString(node))
-	ctx.RawSetString(__RUNTIME_LUA_CTX_MATCH_ID, lua.LString(fmt.Sprintf("%v.%v", id.String(), node)))
+	ctx.RawSetString(__RUNTIME_LUA_CTX_MATCH_ID, lua.LString(nodeQualifiedID(id, node)))
 	ctx.RawSetString(__RUNTIME_LUA_CTX_MATCH_NODE, lua.LString(node))
 
 	// Require the match module to load it (and its dependencies) and get its returned value.
@@ -178,7 +178,7 @@ func NewRuntimeLuaMatchCore(logger *zap.Logger, module string, db *sql.DB, proto
 		id:         id,
 		node:       node,
 		stopped:    stopped,
-		idStr:      fmt.Sprintf("%v.%v", id.String(), node),
+		idStr:      nodeQualifiedID(id, node),
 		module:     module,
 		createTime: time.Now().UTC().UnixNano() / int64(time.Millisecond),
 		stream: PresenceStream{
