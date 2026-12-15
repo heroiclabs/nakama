@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/handlers"
@@ -98,6 +99,20 @@ type LocalMetrics struct {
 	metricsCollectionScope tally.Scope
 	prometheusCloser       io.Closer
 	prometheusHTTPServer   *http.Server
+
+	// Handles to fixed-name metrics, each group resolved on first use so series appear exactly when first recorded.
+	requestMetrics     func() *requestHandles
+	messageRecvMetrics func() *messageRecvHandles
+	messageSentMetrics func() *messageSentHandles
+	beforeMetrics      func() *hookHandles
+	afterMetrics       func() *hookHandles
+
+	// Per-endpoint handles, keyed by registered API method name or RPC ID.
+	apiEndpoints    MapOf[string, *endpointHandles]
+	apiRpcEndpoints MapOf[string, *endpointHandles]
+	wsRpcEndpoints  MapOf[string, *endpointHandles]
+	beforeHooks     MapOf[string, *hookHandles]
+	afterHooks      MapOf[string, *hookHandles]
 }
 
 func NewLocalMetrics(logger, startupLogger *zap.Logger, db *sql.DB, config Config) *LocalMetrics {
@@ -169,6 +184,35 @@ func NewLocalMetrics(logger, startupLogger *zap.Logger, db *sql.DB, config Confi
 		m.prometheusCustomScope = newMetricsLimitedScope(m.prometheusCustomScope, int64(config.GetMetrics().CustomScopeLimit))
 		m.metricsCollectionScope = newMetricsLimitedScope(m.metricsCollectionScope, int64(config.GetMetrics().CustomScopeLimit))
 	}
+
+	scope := m.PrometheusScope
+	m.requestMetrics = sync.OnceValue(func() *requestHandles {
+		return &requestHandles{
+			overallCount:     scope.Counter("overall_count"),
+			overallRecvBytes: scope.Counter("overall_recv_bytes"),
+			overallSentBytes: scope.Counter("overall_sent_bytes"),
+			overallLatencyMs: scope.Timer("overall_latency_ms"),
+			count:            scope.Counter("overall_request_count"),
+			recvBytes:        scope.Counter("overall_request_recv_bytes"),
+			sentBytes:        scope.Counter("overall_request_sent_bytes"),
+		}
+	})
+	m.messageRecvMetrics = sync.OnceValue(func() *messageRecvHandles {
+		return &messageRecvHandles{
+			overallCount:     scope.Counter("overall_count"),
+			overallRecvBytes: scope.Counter("overall_recv_bytes"),
+			count:            scope.Counter("overall_message_count"),
+			recvBytes:        scope.Counter("overall_message_recv_bytes"),
+		}
+	})
+	m.messageSentMetrics = sync.OnceValue(func() *messageSentHandles {
+		return &messageSentHandles{
+			overallSentBytes: scope.Counter("overall_sent_bytes"),
+			sentBytes:        scope.Counter("overall_message_sent_bytes"),
+		}
+	})
+	m.beforeMetrics = sync.OnceValue(func() *hookHandles { return newHookHandles(scope, "overall_before") })
+	m.afterMetrics = sync.OnceValue(func() *hookHandles { return newHookHandles(scope, "overall_after") })
 
 	// Check if exposing Prometheus metrics directly is enabled.
 	if config.GetMetrics().PrometheusPort > 0 {
@@ -246,9 +290,118 @@ func (m *LocalMetrics) SnapshotSentKbSec() float64 {
 	return m.snapshotSentKbSec.Load()
 }
 
-func (m *LocalMetrics) Api(id string, elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code) {
-	id = strings.TrimPrefix(id, API_PREFIX)
+// requestHandles are the fixed-name metrics recorded for every API, API RPC and WS RPC request.
+type requestHandles struct {
+	overallCount, overallRecvBytes, overallSentBytes tally.Counter
+	overallLatencyMs                                 tally.Timer
+	count, recvBytes, sentBytes                      tally.Counter // overall_request_*
+}
 
+type messageRecvHandles struct {
+	overallCount, overallRecvBytes, count, recvBytes tally.Counter
+}
+
+type messageSentHandles struct {
+	overallSentBytes, sentBytes tally.Counter
+}
+
+// hookHandles are the metrics of one before or after hook, or of all of them.
+type hookHandles struct {
+	scope              tally.Scope
+	errorsName         string
+	count              tally.Counter
+	latencyMs, latency tally.Timer
+}
+
+func newHookHandles(scope tally.Scope, prefix string) *hookHandles {
+	return &hookHandles{
+		scope:      scope,
+		errorsName: prefix + "_errors",
+		count:      scope.Counter(prefix + "_count"),
+		latencyMs:  scope.Timer(prefix + "_latency_ms"),
+		latency:    scope.Timer(prefix + "_latency"),
+	}
+}
+
+func (h *hookHandles) record(elapsed time.Duration, isErr bool) {
+	h.count.Inc(1)
+	h.latencyMs.Record(elapsed)
+	h.latency.Record(elapsed)
+	if isErr {
+		// Rare, so resolved on use: the series appears only on the first error.
+		h.scope.Counter(h.errorsName).Inc(1)
+	}
+}
+
+const numGrpcCodes = int(codes.Unauthenticated) + 1
+
+// endpointHandles are the metrics of one API method or RPC ID, created on its first call.
+type endpointHandles struct {
+	scope                       tally.Scope
+	errorsName                  string
+	count, recvBytes, sentBytes tally.Counter
+	latencyMs                   tally.Timer
+	labeled                     [numGrpcCodes]atomic.Pointer[labeledHandles] // Indexed by codes.Code.
+}
+
+func newEndpointHandles(scope tally.Scope, prefix string) *endpointHandles {
+	return &endpointHandles{
+		scope:      scope,
+		errorsName: prefix + "errors",
+		count:      scope.Counter(prefix + "count"),
+		recvBytes:  scope.Counter(prefix + "recv_bytes"),
+		sentBytes:  scope.Counter(prefix + "sent_bytes"),
+		latencyMs:  scope.Timer(prefix + "latency_ms"),
+	}
+}
+
+func (e *endpointHandles) record(elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code) {
+	e.count.Inc(1)
+	e.recvBytes.Inc(recvBytes)
+	e.sentBytes.Inc(sentBytes)
+	e.latencyMs.Record(elapsed)
+	if rpcCode != codes.OK {
+		// Rare, so resolved on use: the series appears only on the first error.
+		e.scope.Counter(e.errorsName).Inc(1)
+	}
+}
+
+// labeledHandles are the metrics in the labeled transport/rpc_id/rpc_code format.
+type labeledHandles struct {
+	count, recvBytes, sentBytes tally.Counter
+	latency                     tally.Timer
+}
+
+func (e *endpointHandles) labeledFor(root tally.Scope, transport, id string, rpcCode codes.Code) *labeledHandles {
+	// Runtime code may return codes outside the gRPC range; those are not cached.
+	cacheable := int(rpcCode) < numGrpcCodes
+	if cacheable {
+		if l := e.labeled[rpcCode].Load(); l != nil {
+			return l
+		}
+	}
+	scope := root.Tagged(map[string]string{"transport": transport, "rpc_id": id, "rpc_code": rpcCode.String()})
+	l := &labeledHandles{
+		count:     scope.Counter("count"),
+		recvBytes: scope.Counter("recv_bytes"),
+		sentBytes: scope.Counter("sent_bytes"),
+		latency:   scope.Timer("latency"),
+	}
+	if cacheable {
+		// A concurrent first call stores handles to the same tally metrics, so either store is correct.
+		e.labeled[rpcCode].Store(l)
+	}
+	return l
+}
+
+func (l *labeledHandles) record(elapsed time.Duration, recvBytes, sentBytes int64) {
+	l.count.Inc(1)
+	l.recvBytes.Inc(recvBytes)
+	l.sentBytes.Inc(sentBytes)
+	l.latency.Record(elapsed)
+}
+
+func (m *LocalMetrics) recordRequest(elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code) {
 	// Increment ongoing statistics for current measurement window.
 	m.currentMsTotal.Add(int64(elapsed / time.Millisecond))
 	m.currentReqCount.Inc()
@@ -256,182 +409,95 @@ func (m *LocalMetrics) Api(id string, elapsed time.Duration, recvBytes, sentByte
 	m.currentSentBytes.Add(sentBytes)
 
 	// Global stats.
-	m.PrometheusScope.Counter("overall_count").Inc(1)
-	m.PrometheusScope.Counter("overall_request_count").Inc(1)
-	m.PrometheusScope.Counter("overall_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_request_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Counter("overall_request_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Timer("overall_latency_ms").Record(elapsed)
-
-	// Per-endpoint stats.
-	m.PrometheusScope.Counter(id + "_count").Inc(1)
-	m.PrometheusScope.Counter(id + "_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter(id + "_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Timer(id + "_latency_ms").Record(elapsed)
+	h := m.requestMetrics()
+	h.overallCount.Inc(1)
+	h.count.Inc(1)
+	h.overallRecvBytes.Inc(recvBytes)
+	h.recvBytes.Inc(recvBytes)
+	h.overallSentBytes.Inc(sentBytes)
+	h.sentBytes.Inc(sentBytes)
+	h.overallLatencyMs.Record(elapsed)
 
 	// Error stats if applicable.
 	if rpcCode != codes.OK {
 		m.PrometheusScope.Counter("overall_errors").Inc(1)
 		m.PrometheusScope.Counter("overall_request_errors").Inc(1)
-		m.PrometheusScope.Counter(id + "_errors").Inc(1)
 	}
+}
 
-	// New metrics format
-	labels := map[string]string{"transport": "api", "rpc_id": id, "rpc_code": rpcCode.String()}
-	labeledScope := m.PrometheusScope.Tagged(labels)
-	labeledScope.Counter("count").Inc(1)
-	labeledScope.Counter("recv_bytes").Inc(recvBytes)
-	labeledScope.Counter("sent_bytes").Inc(sentBytes)
-	labeledScope.Timer("latency").Record(elapsed)
+func (m *LocalMetrics) apiEndpoint(id string) *endpointHandles {
+	if v, ok := m.apiEndpoints.Load(id); ok {
+		return v
+	}
+	v, _ := m.apiEndpoints.LoadOrStore(id, newEndpointHandles(m.PrometheusScope, id+"_"))
+	return v
+}
+
+// rpcEndpoint takes one cache per transport, since the labeled handles differ by transport.
+func (m *LocalMetrics) rpcEndpoint(cache *MapOf[string, *endpointHandles], id string) *endpointHandles {
+	if v, ok := cache.Load(id); ok {
+		return v
+	}
+	v, _ := cache.LoadOrStore(id, newEndpointHandles(m.PrometheusScope.Tagged(map[string]string{"rpc_id": id}), "Rpc_"))
+	return v
+}
+
+func (m *LocalMetrics) hook(cache *MapOf[string, *hookHandles], prefix, name string) *hookHandles {
+	if v, ok := cache.Load(name); ok {
+		return v
+	}
+	v, _ := cache.LoadOrStore(name, newHookHandles(m.PrometheusScope, prefix+strings.TrimPrefix(name, API_PREFIX)))
+	return v
+}
+
+func (m *LocalMetrics) Api(id string, elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code) {
+	id = strings.TrimPrefix(id, API_PREFIX)
+	m.recordRequest(elapsed, recvBytes, sentBytes, rpcCode)
+	endpoint := m.apiEndpoint(id)
+	endpoint.record(elapsed, recvBytes, sentBytes, rpcCode)
+	endpoint.labeledFor(m.PrometheusScope, "api", id, rpcCode).record(elapsed, recvBytes, sentBytes)
 }
 
 func (m *LocalMetrics) ApiRpc(id string, elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code) {
-	// Increment ongoing statistics for current measurement window.
-	m.currentMsTotal.Add(int64(elapsed / time.Millisecond))
-	m.currentReqCount.Inc()
-	m.currentRecvBytes.Add(recvBytes)
-	m.currentSentBytes.Add(sentBytes)
-
-	// Global stats.
-	m.PrometheusScope.Counter("overall_count").Inc(1)
-	m.PrometheusScope.Counter("overall_request_count").Inc(1)
-	m.PrometheusScope.Counter("overall_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_request_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Counter("overall_request_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Timer("overall_latency_ms").Record(elapsed)
-
-	// Per-endpoint stats.
-	taggedScope := m.PrometheusScope.Tagged(map[string]string{"rpc_id": id})
-	taggedScope.Counter("Rpc_count").Inc(1)
-	taggedScope.Counter("Rpc_recv_bytes").Inc(recvBytes)
-	taggedScope.Counter("Rpc_sent_bytes").Inc(sentBytes)
-	taggedScope.Timer("Rpc_latency_ms").Record(elapsed)
-
-	// Error stats if applicable.
-	if rpcCode != codes.OK {
-		m.PrometheusScope.Counter("overall_errors").Inc(1)
-		m.PrometheusScope.Counter("overall_request_errors").Inc(1)
-		taggedScope.Counter("Rpc_errors").Inc(1)
-	}
-
-	// New metrics format
-	labels := map[string]string{"transport": "api_rpc", "rpc_id": id, "rpc_code": rpcCode.String()}
-	labeledScope := m.PrometheusScope.Tagged(labels)
-	labeledScope.Counter("count").Inc(1)
-	labeledScope.Counter("recv_bytes").Inc(recvBytes)
-	labeledScope.Counter("sent_bytes").Inc(sentBytes)
-	labeledScope.Timer("latency").Record(elapsed)
+	m.recordRequest(elapsed, recvBytes, sentBytes, rpcCode)
+	endpoint := m.rpcEndpoint(&m.apiRpcEndpoints, id)
+	endpoint.record(elapsed, recvBytes, sentBytes, rpcCode)
+	endpoint.labeledFor(m.PrometheusScope, "api_rpc", id, rpcCode).record(elapsed, recvBytes, sentBytes)
 }
 
 func (m *LocalMetrics) WsRpc(id string, elapsed time.Duration, recvBytes, sentBytes int64, rpcCode codes.Code) {
-	// Increment ongoing statistics for current measurement window.
-	m.currentMsTotal.Add(int64(elapsed / time.Millisecond))
-	m.currentReqCount.Inc()
-	m.currentRecvBytes.Add(recvBytes)
-	m.currentSentBytes.Add(sentBytes)
-
-	// Global stats.
-	m.PrometheusScope.Counter("overall_count").Inc(1)
-	m.PrometheusScope.Counter("overall_request_count").Inc(1)
-	m.PrometheusScope.Counter("overall_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_request_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Counter("overall_request_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Timer("overall_latency_ms").Record(elapsed)
-
-	// Per-endpoint stats.
-	taggedScope := m.PrometheusScope.Tagged(map[string]string{"rpc_id": id})
-	taggedScope.Counter("Rpc_count").Inc(1)
-	taggedScope.Counter("Rpc_recv_bytes").Inc(recvBytes)
-	taggedScope.Counter("Rpc_sent_bytes").Inc(sentBytes)
-	taggedScope.Timer("Rpc_latency_ms").Record(elapsed)
-
-	// Error stats if applicable.
-	if rpcCode != codes.OK {
-		m.PrometheusScope.Counter("overall_errors").Inc(1)
-		m.PrometheusScope.Counter("overall_request_errors").Inc(1)
-		taggedScope.Counter("Rpc_errors").Inc(1)
-	}
-
-	// New metrics format
-	labels := map[string]string{"transport": "ws_rpc", "rpc_id": id, "rpc_code": rpcCode.String()}
-	labeledScope := m.PrometheusScope.Tagged(labels)
-	labeledScope.Counter("count").Inc(1)
-	labeledScope.Counter("recv_bytes").Inc(recvBytes)
-	labeledScope.Counter("sent_bytes").Inc(sentBytes)
-	labeledScope.Timer("latency").Record(elapsed)
+	m.recordRequest(elapsed, recvBytes, sentBytes, rpcCode)
+	endpoint := m.rpcEndpoint(&m.wsRpcEndpoints, id)
+	endpoint.record(elapsed, recvBytes, sentBytes, rpcCode)
+	endpoint.labeledFor(m.PrometheusScope, "ws_rpc", id, rpcCode).record(elapsed, recvBytes, sentBytes)
 }
 
 func (m *LocalMetrics) ApiBefore(name string, elapsed time.Duration, isErr bool) {
-	name = "before_" + strings.TrimPrefix(name, API_PREFIX)
-
-	// Global stats.
-	m.PrometheusScope.Counter("overall_before_count").Inc(1)
-	m.PrometheusScope.Timer("overall_before_latency_ms").Record(elapsed)
-	m.PrometheusScope.Timer("overall_before_latency").Record(elapsed)
-
-	// Per-endpoint stats.
-	m.PrometheusScope.Counter(name + "_count").Inc(1)
-	m.PrometheusScope.Timer(name + "_latency_ms").Record(elapsed)
-	m.PrometheusScope.Timer(name + "_latency").Record(elapsed)
-
-	// Error stats if applicable.
-	if isErr {
-		m.PrometheusScope.Counter("overall_before_errors").Inc(1)
-		m.PrometheusScope.Counter(name + "_errors").Inc(1)
-	}
+	m.beforeMetrics().record(elapsed, isErr)
+	m.hook(&m.beforeHooks, "before_", name).record(elapsed, isErr)
 }
 
 func (m *LocalMetrics) ApiAfter(name string, elapsed time.Duration, isErr bool) {
-	name = "after_" + strings.TrimPrefix(name, API_PREFIX)
-
-	// Global stats.
-	m.PrometheusScope.Counter("overall_after_count").Inc(1)
-	m.PrometheusScope.Timer("overall_after_latency_ms").Record(elapsed)
-	m.PrometheusScope.Timer("overall_after_latency").Record(elapsed)
-
-	// Per-endpoint stats.
-	m.PrometheusScope.Counter(name + "_count").Inc(1)
-	m.PrometheusScope.Timer(name + "_latency_ms").Record(elapsed)
-	m.PrometheusScope.Timer(name + "_latency").Record(elapsed)
-
-	// Error stats if applicable.
-	if isErr {
-		m.PrometheusScope.Counter("overall_after_errors").Inc(1)
-		m.PrometheusScope.Counter(name + "_errors").Inc(1)
-	}
+	m.afterMetrics().record(elapsed, isErr)
+	m.hook(&m.afterHooks, "after_", name).record(elapsed, isErr)
 }
 
 func (m *LocalMetrics) Message(recvBytes int64, isErr bool) {
-	//name = strings.TrimPrefix(name, API_PREFIX)
-
 	// Increment ongoing statistics for current measurement window.
-	//m.currentMsTotal.Add(int64(elapsed / time.Millisecond))
 	m.currentReqCount.Inc()
 	m.currentRecvBytes.Add(recvBytes)
-	//m.currentSentBytes.Add(sentBytes)
 
 	// Global stats.
-	m.PrometheusScope.Counter("overall_count").Inc(1)
-	m.PrometheusScope.Counter("overall_message_count").Inc(1)
-	m.PrometheusScope.Counter("overall_recv_bytes").Inc(recvBytes)
-	m.PrometheusScope.Counter("overall_message_recv_bytes").Inc(recvBytes)
-	//m.PrometheusScope.Counter("overall_sent_bytes").Inc(sentBytes)
-	//m.PrometheusScope.Timer("overall_latency_ms").Record(elapsed)
-
-	// Per-message stats.
-	//m.PrometheusScope.Counter(name + "_count").Inc(1)
-	//m.PrometheusScope.Counter(name + "_recv_bytes").Inc(recvBytes)
-	//m.PrometheusScope.Counter(name + "_sent_bytes").Inc(sentBytes)
-	//m.PrometheusScope.Timer(name + "_latency_ms").Record(elapsed)
+	h := m.messageRecvMetrics()
+	h.overallCount.Inc(1)
+	h.count.Inc(1)
+	h.overallRecvBytes.Inc(recvBytes)
+	h.recvBytes.Inc(recvBytes)
 
 	// Error stats if applicable.
 	if isErr {
 		m.PrometheusScope.Counter("overall_errors").Inc(1)
 		m.PrometheusScope.Counter("overall_message_errors").Inc(1)
-		//m.PrometheusScope.Counter(name + "_errors").Inc(1)
 	}
 }
 
@@ -440,8 +506,9 @@ func (m *LocalMetrics) MessageBytesSent(sentBytes int64) {
 	m.currentSentBytes.Add(sentBytes)
 
 	// Global stats.
-	m.PrometheusScope.Counter("overall_sent_bytes").Inc(sentBytes)
-	m.PrometheusScope.Counter("overall_message_sent_bytes").Inc(sentBytes)
+	h := m.messageSentMetrics()
+	h.overallSentBytes.Inc(sentBytes)
+	h.sentBytes.Inc(sentBytes)
 }
 
 // Set the absolute value of currently allocated Lua runtime VMs.

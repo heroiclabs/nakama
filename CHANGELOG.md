@@ -4,9 +4,13 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Changed
+- Lower CPU and allocation overhead when recording metrics for real-time messages and API, RPC and hook calls. Reported metrics are unchanged.
+
 ### Fixed
 - Fix startup errors for invalid `runtime.lua_max_count` and `runtime.js_max_count` values reporting the minimum count instead of the configured maximum.
 - Include `party` settings and config file paths in the console config view.
+- Fix a server crash when a Fleet Manager create callback registered as `nil` is invoked.
 
 ## [3.43.0] - 2026-12-14
 ### Added
