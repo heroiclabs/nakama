@@ -259,7 +259,7 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 		logger.Fatal("Minimum Lua runtime instance count must be >= 0", zap.Int("runtime.lua_min_count", c.GetRuntime().GetLuaMinCount()))
 	}
 	if c.GetRuntime().GetLuaMaxCount() < 1 {
-		logger.Fatal("Maximum Lua runtime instance count must be >= 1", zap.Int("runtime.lua_max_count", c.GetRuntime().GetLuaMinCount()))
+		logger.Fatal("Maximum Lua runtime instance count must be >= 1", zap.Int("runtime.lua_max_count", c.GetRuntime().GetLuaMaxCount()))
 	}
 	if c.GetRuntime().GetLuaMinCount() > c.GetRuntime().GetLuaMaxCount() {
 		logger.Fatal("Minimum Lua runtime instance count must be less than or equal to maximum Lua runtime instance count", zap.Int("runtime.lua_min_count", c.GetRuntime().GetLuaMinCount()), zap.Int("runtime.lua_max_count", c.GetRuntime().GetLuaMaxCount()))
@@ -274,7 +274,7 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 		logger.Fatal("Minimum JavaScript runtime instance count must be >= 0", zap.Int("runtime.js_min_count", c.GetRuntime().JsMinCount))
 	}
 	if c.GetRuntime().JsMaxCount < 1 {
-		logger.Fatal("Maximum JavaScript runtime instance count must be >= 1", zap.Int("runtime.js_max_count", c.GetRuntime().JsMinCount))
+		logger.Fatal("Maximum JavaScript runtime instance count must be >= 1", zap.Int("runtime.js_max_count", c.GetRuntime().JsMaxCount))
 	}
 	if c.GetRuntime().JsMinCount > c.GetRuntime().JsMaxCount {
 		logger.Fatal("Minimum JavaScript runtime instance count must be less than or equal to maximum JavaScript runtime instance count", zap.Int("runtime.js_min_count", c.GetRuntime().JsMinCount), zap.Int("runtime.js_max_count", c.GetRuntime().JsMaxCount))
@@ -323,12 +323,6 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	}
 	if c.GetMatchmaker().IntervalSec < 1 {
 		logger.Fatal("Matchmaker interval time seconds must be >= 1", zap.Int("matchmaker.interval_sec", c.GetMatchmaker().IntervalSec))
-	}
-	if c.GetMatchmaker().MaxIntervals < 1 {
-		logger.Fatal("Matchmaker max intervals must be >= 1", zap.Int("matchmaker.max_intervals", c.GetMatchmaker().MaxIntervals))
-	}
-	if c.GetMatchmaker().RevThreshold < 0 {
-		logger.Fatal("Matchmaker reverse matching threshold must be >= 0", zap.Int("matchmaker.rev_threshold", c.GetMatchmaker().RevThreshold))
 	}
 	if c.GetMatchmaker().MaxIntervals < 1 {
 		logger.Fatal("Matchmaker max intervals must be >= 1", zap.Int("matchmaker.max_intervals", c.GetMatchmaker().MaxIntervals))
@@ -560,6 +554,7 @@ func (c *config) Clone() (Config, error) {
 
 	nc := &config{
 		Name:             c.Name,
+		Config:           slices.Clone(c.Config),
 		Datadir:          c.Datadir,
 		ShutdownGraceSec: c.ShutdownGraceSec,
 		Logger:           c.Logger.Clone(),
@@ -579,6 +574,7 @@ func (c *config) Clone() (Config, error) {
 		GoogleAuth:       c.GoogleAuth.Clone(),
 		Storage:          c.Storage.Clone(),
 		MFA:              c.MFA.Clone(),
+		Party:            c.Party.Clone(),
 		Limit:            c.Limit,
 	}
 
@@ -1700,7 +1696,7 @@ func NewMFAConfig() *MFAConfig {
 
 type PartyConfig struct {
 	LabelUpdateIntervalMs int `yaml:"label_update_interval_ms" json:"label_update_interval_ms" usage:"Time in milliseconds between party label update batch processes. Default 1000."`
-	IdleCheckIntervalMs   int `yaml:"idle_check_interval_ms" json:"idle_check_interval_ms" usage:"Time in milliseconds between party idle checks. Default 30000"`
+	IdleCheckIntervalMs   int `yaml:"idle_check_interval_ms" json:"idle_check_interval_ms" usage:"Time in milliseconds between party idle checks. Default 30000."`
 }
 
 func (cfg *PartyConfig) Clone() *PartyConfig {
