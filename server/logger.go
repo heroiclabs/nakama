@@ -268,7 +268,7 @@ func LoggerWithTraceId(ctx context.Context, logger *zap.Logger) (*zap.Logger, st
 	traceId := ctx.Value(ctxTraceId{})
 	if traceId != nil {
 		if traceIdStr, ok := traceId.(string); ok && traceIdStr != "" {
-			return logger.With(zap.String("trace_id", traceIdStr)), traceIdStr
+			return logger.WithLazy(zap.String("trace_id", traceIdStr)), traceIdStr
 		}
 	}
 
