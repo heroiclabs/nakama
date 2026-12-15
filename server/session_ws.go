@@ -324,7 +324,8 @@ IncomingLoop:
 				break IncomingLoop
 			}
 		default:
-			requestLogger := s.logger.With(zap.String("cid", request.Cid))
+			// Most messages are processed without logging, so the field is only encoded once the logger is used.
+			requestLogger := s.logger.WithLazy(zap.String("cid", request.Cid))
 			if !s.processRequest(requestLogger, request) {
 				reason = "error processing message"
 				break IncomingLoop

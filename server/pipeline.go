@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"reflect"
 	"strings"
 	"time"
 
@@ -67,9 +68,29 @@ func NewPipeline(logger *zap.Logger, config Config, db *sql.DB, protojsonMarshal
 	}
 }
 
+// rtMessageName is a real-time message type's name, as used in logs, and its before and after hook ID.
+type rtMessageName struct {
+	name string
+	id   string
+}
+
+// rtMessageNames caches the names of the message types ProcessRequest handles, so they are not formatted per message.
+var rtMessageNames MapOf[reflect.Type, rtMessageName]
+
+func rtMessageNameOf(message any) rtMessageName {
+	messageType := reflect.TypeOf(message)
+	if name, ok := rtMessageNames.Load(messageType); ok {
+		return name
+	}
+	name := fmt.Sprintf("%T", message)
+	cached, _ := rtMessageNames.LoadOrStore(messageType, rtMessageName{name: name, id: strings.ToLower(name)})
+	return cached
+}
+
 func (p *Pipeline) ProcessRequest(logger *zap.Logger, session Session, in *rtapi.Envelope) bool {
 	traceID := uuid.Must(uuid.NewV4()).String()
-	logger = logger.With(zap.String("trace_id", traceID))
+	// Most messages are processed without logging, so the field is only encoded once the logger is used.
+	logger = logger.WithLazy(zap.String("trace_id", traceID))
 	ctx := context.WithValue(session.Context(), ctxTraceId{}, traceID)
 
 	if logger.Core().Enabled(zap.DebugLevel) { // remove extra heavy reflection processing
@@ -85,12 +106,15 @@ func (p *Pipeline) ProcessRequest(logger *zap.Logger, session Session, in *rtapi
 	}
 
 	var pipelineFn func(context.Context, *zap.Logger, Session, *rtapi.Envelope) (bool, *rtapi.Envelope)
+	// Set for handlers that never use their context, so it only needs the processing deadline when hooks run. A handler
+	// that starts using its context must drop this, or it runs without the deadline.
+	var ignoresCtx bool
 
 	switch in.Message.(type) {
 	case *rtapi.Envelope_ChannelJoin:
 		pipelineFn = p.channelJoin
 	case *rtapi.Envelope_ChannelLeave:
-		pipelineFn = p.channelLeave
+		pipelineFn, ignoresCtx = p.channelLeave, true
 	case *rtapi.Envelope_ChannelMessageSend:
 		pipelineFn = p.channelMessageSend
 	case *rtapi.Envelope_ChannelMessageUpdate:
@@ -100,25 +124,25 @@ func (p *Pipeline) ProcessRequest(logger *zap.Logger, session Session, in *rtapi
 	case *rtapi.Envelope_MatchCreate:
 		pipelineFn = p.matchCreate
 	case *rtapi.Envelope_MatchDataSend:
-		pipelineFn = p.matchDataSend
+		pipelineFn, ignoresCtx = p.matchDataSend, true
 	case *rtapi.Envelope_MatchJoin:
 		pipelineFn = p.matchJoin
 	case *rtapi.Envelope_MatchLeave:
-		pipelineFn = p.matchLeave
+		pipelineFn, ignoresCtx = p.matchLeave, true
 	case *rtapi.Envelope_MatchmakerAdd:
 		pipelineFn = p.matchmakerAdd
 	case *rtapi.Envelope_MatchmakerRemove:
-		pipelineFn = p.matchmakerRemove
+		pipelineFn, ignoresCtx = p.matchmakerRemove, true
 	case *rtapi.Envelope_Ping:
-		pipelineFn = p.ping
+		pipelineFn, ignoresCtx = p.ping, true
 	case *rtapi.Envelope_Pong:
-		pipelineFn = p.pong
+		pipelineFn, ignoresCtx = p.pong, true
 	case *rtapi.Envelope_Rpc:
 		pipelineFn = p.rpc
 	case *rtapi.Envelope_StatusFollow:
 		pipelineFn = p.statusFollow
 	case *rtapi.Envelope_StatusUnfollow:
-		pipelineFn = p.statusUnfollow
+		pipelineFn, ignoresCtx = p.statusUnfollow, true
 	case *rtapi.Envelope_StatusUpdate:
 		pipelineFn = p.statusUpdate
 	case *rtapi.Envelope_PartyCreate:
@@ -126,7 +150,7 @@ func (p *Pipeline) ProcessRequest(logger *zap.Logger, session Session, in *rtapi
 	case *rtapi.Envelope_PartyJoin:
 		pipelineFn = p.partyJoin
 	case *rtapi.Envelope_PartyLeave:
-		pipelineFn = p.partyLeave
+		pipelineFn, ignoresCtx = p.partyLeave, true
 	case *rtapi.Envelope_PartyPromote:
 		pipelineFn = p.partyPromote
 	case *rtapi.Envelope_PartyAccept:
@@ -156,49 +180,51 @@ func (p *Pipeline) ProcessRequest(logger *zap.Logger, session Session, in *rtapi
 		return false
 	}
 
-	var messageName, messageNameID string
-
-	ctx, cancelFn := context.WithTimeout(ctx, p.processingTimeout)
-	defer cancelFn()
-
-	switch in.Message.(type) {
-	case *rtapi.Envelope_Rpc:
+	var messageName string
+	var beforeFn RuntimeBeforeRtFunction
+	var afterFn RuntimeAfterRtFunction
+	if _, isRpc := in.Message.(*rtapi.Envelope_Rpc); !isRpc {
 		// No before/after hooks on RPC. RPC handles its own metrics in pipeline_rpc.go.
-	default:
-		messageName = fmt.Sprintf("%T", in.Message)
-		messageNameID = strings.ToLower(messageName)
+		name := rtMessageNameOf(in.Message)
+		messageName = name.name
+		beforeFn = p.runtime.BeforeRt(name.id)
+		afterFn = p.runtime.AfterRt(name.id)
+	}
 
-		if fn := p.runtime.BeforeRt(messageNameID); fn != nil {
-			hookResult, hookErr := fn(ctx, logger, traceID, session.UserID().String(), session.Username(), session.Vars(), session.Expiry(), session.ID().String(), session.ClientIP(), session.ClientPort(), session.Lang(), in)
+	if !ignoresCtx || beforeFn != nil || afterFn != nil {
+		var cancelFn context.CancelFunc
+		ctx, cancelFn = context.WithTimeout(ctx, p.processingTimeout)
+		defer cancelFn()
+	}
 
-			if hookErr != nil {
-				// Errors from before hooks do not close the session.
-				_ = session.Send(&rtapi.Envelope{Cid: in.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
-					Code:    int32(rtapi.Error_RUNTIME_FUNCTION_EXCEPTION),
-					Message: hookErr.Error(),
-				}}}, true)
-				return true
-			} else if hookResult == nil {
-				// If result is nil, requested resource is disabled. Sessions calling disabled resources will be closed.
-				logger.Warn("Intercepted a disabled resource.", zap.String("resource", messageName))
-				_ = session.Send(&rtapi.Envelope{Cid: in.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
-					Code:    int32(rtapi.Error_UNRECOGNIZED_PAYLOAD),
-					Message: "Requested resource was not found.",
-				}}}, true)
-				return false
-			}
+	if beforeFn != nil {
+		hookResult, hookErr := beforeFn(ctx, logger, traceID, session.UserID().String(), session.Username(), session.Vars(), session.Expiry(), session.ID().String(), session.ClientIP(), session.ClientPort(), session.Lang(), in)
 
-			in = hookResult
+		if hookErr != nil {
+			// Errors from before hooks do not close the session.
+			_ = session.Send(&rtapi.Envelope{Cid: in.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
+				Code:    int32(rtapi.Error_RUNTIME_FUNCTION_EXCEPTION),
+				Message: hookErr.Error(),
+			}}}, true)
+			return true
+		} else if hookResult == nil {
+			// If result is nil, requested resource is disabled. Sessions calling disabled resources will be closed.
+			logger.Warn("Intercepted a disabled resource.", zap.String("resource", messageName))
+			_ = session.Send(&rtapi.Envelope{Cid: in.Cid, Message: &rtapi.Envelope_Error{Error: &rtapi.Error{
+				Code:    int32(rtapi.Error_UNRECOGNIZED_PAYLOAD),
+				Message: "Requested resource was not found.",
+			}}}, true)
+			return false
 		}
+
+		in = hookResult
 	}
 
 	success, out := pipelineFn(ctx, logger, session, in)
 
-	if success && messageName != "" {
-		// Unsuccessful operations do not trigger after hooks.
-		if fn := p.runtime.AfterRt(messageNameID); fn != nil {
-			_ = fn(ctx, logger, traceID, session.UserID().String(), session.Username(), session.Vars(), session.Expiry(), session.ID().String(), session.ClientIP(), session.ClientPort(), session.Lang(), out, in)
-		}
+	// Unsuccessful operations do not trigger after hooks.
+	if success && afterFn != nil {
+		_ = afterFn(ctx, logger, traceID, session.UserID().String(), session.Username(), session.Vars(), session.Expiry(), session.ID().String(), session.ClientIP(), session.ClientPort(), session.Lang(), out, in)
 	}
 
 	return true
