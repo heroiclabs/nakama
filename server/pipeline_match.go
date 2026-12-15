@@ -30,11 +30,6 @@ import (
 
 var matchStreamModes = map[uint8]struct{}{StreamModeMatchAuthoritative: {}, StreamModeMatchRelayed: {}}
 
-type matchDataFilter struct {
-	userID    uuid.UUID
-	sessionID uuid.UUID
-}
-
 func (p *Pipeline) matchCreate(ctx context.Context, logger *zap.Logger, session Session, envelope *rtapi.Envelope) (bool, *rtapi.Envelope) {
 	name := envelope.GetMatchCreate().Name
 	var matchID uuid.UUID
@@ -378,20 +373,16 @@ func (p *Pipeline) matchDataSend(ctx context.Context, logger *zap.Logger, sessio
 		return true, nil
 	}
 
-	// Parse any filters.
-	var filters []*matchDataFilter
+	// Parse any filters. Only session IDs are needed for routing, other fields are ignored.
+	var filters []uuid.UUID
 	if len(incoming.Presences) != 0 {
-		filters = make([]*matchDataFilter, len(incoming.Presences))
+		filters = make([]uuid.UUID, len(incoming.Presences))
 		for i := 0; i < len(incoming.Presences); i++ {
-			userID, err := uuid.FromString(incoming.Presences[i].UserId)
-			if err != nil {
-				return false, nil
-			}
 			sessionID, err := uuid.FromString(incoming.Presences[i].SessionId)
 			if err != nil {
 				return false, nil
 			}
-			filters[i] = &matchDataFilter{userID: userID, sessionID: sessionID}
+			filters[i] = sessionID
 		}
 	}
 
@@ -419,7 +410,7 @@ func (p *Pipeline) matchDataSend(ctx context.Context, logger *zap.Logger, sessio
 			// Check if this presence is specified in the filters.
 			filterFound := false
 			for j := 0; j < len(filters); j++ {
-				if filter := filters[j]; presenceID.SessionID == filter.sessionID {
+				if presenceID.SessionID == filters[j] {
 					// If a filter matches, drop it.
 					filters[j] = filters[len(filters)-1]
 					filters = filters[:len(filters)-1]

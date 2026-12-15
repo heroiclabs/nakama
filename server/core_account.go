@@ -180,6 +180,8 @@ FROM users u`
 		return nil, err
 	}
 
+	m := pgtype.NewMap()
+
 	accounts := make([]*api.Account, 0, len(userIDs))
 	for rows.Next() {
 		var userID string
@@ -205,8 +207,6 @@ FROM users u`
 		var verifyTime pgtype.Timestamptz
 		var disableTime pgtype.Timestamptz
 		var deviceIDs pgtype.FlatArray[string]
-
-		m := pgtype.NewMap()
 
 		err = rows.Scan(&userID, &username, &displayName, &avatarURL, &langTag, &location, &timezone, &metadata, &wallet, &email, &apple, &facebook, &facebookInstantGame, &google, &gamecenter, &steam, &customID, &edgeCount, &createTime, &updateTime, &verifyTime, &disableTime, m.SQLScanner(&deviceIDs))
 		if err != nil {
