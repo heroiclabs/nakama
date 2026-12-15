@@ -74,6 +74,8 @@ func TestLocalMetricsRequestAndMessageSeries(t *testing.T) {
 	metrics.WsRpc("my_rpc", time.Millisecond, 2, 3, codes.Code(99))
 	metrics.ApiBefore(getAccount, time.Millisecond, false)
 	metrics.ApiAfter(getAccount, time.Millisecond, true)
+	metrics.PresenceEvent(time.Millisecond, time.Millisecond)
+	metrics.PresenceEvent(time.Millisecond, time.Millisecond)
 
 	counters, timers = metricsSeriesSnapshot(t, metrics)
 	require.Equal(t, map[string]int64{
@@ -126,6 +128,8 @@ func TestLocalMetricsRequestAndMessageSeries(t *testing.T) {
 		"overall_after_errors":    1,
 		"after_GetAccount_count":  1,
 		"after_GetAccount_errors": 1,
+
+		"presence_event_count": 2,
 	}, counters)
 	require.Equal(t, []string{
 		"GetAccount_latency_ms",
@@ -145,6 +149,8 @@ func TestLocalMetricsRequestAndMessageSeries(t *testing.T) {
 		"overall_before_latency",
 		"overall_before_latency_ms",
 		"overall_latency_ms",
+		"presence_event_dequeue_latency_ms",
+		"presence_event_process_latency_ms",
 	}, timers)
 }
 

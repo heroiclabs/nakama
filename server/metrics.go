@@ -106,6 +106,7 @@ type LocalMetrics struct {
 	messageSentMetrics func() *messageSentHandles
 	beforeMetrics      func() *hookHandles
 	afterMetrics       func() *hookHandles
+	presenceMetrics    func() *presenceEventHandles
 
 	// Per-endpoint handles, keyed by registered API method name or RPC ID.
 	apiEndpoints    MapOf[string, *endpointHandles]
@@ -213,6 +214,13 @@ func NewLocalMetrics(logger, startupLogger *zap.Logger, db *sql.DB, config Confi
 	})
 	m.beforeMetrics = sync.OnceValue(func() *hookHandles { return newHookHandles(scope, "overall_before") })
 	m.afterMetrics = sync.OnceValue(func() *hookHandles { return newHookHandles(scope, "overall_after") })
+	m.presenceMetrics = sync.OnceValue(func() *presenceEventHandles {
+		return &presenceEventHandles{
+			count:            scope.Counter("presence_event_count"),
+			dequeueLatencyMs: scope.Timer("presence_event_dequeue_latency_ms"),
+			processLatencyMs: scope.Timer("presence_event_process_latency_ms"),
+		}
+	})
 
 	// Check if exposing Prometheus metrics directly is enabled.
 	if config.GetMetrics().PrometheusPort > 0 {
@@ -303,6 +311,11 @@ type messageRecvHandles struct {
 
 type messageSentHandles struct {
 	overallSentBytes, sentBytes tally.Counter
+}
+
+type presenceEventHandles struct {
+	count                              tally.Counter
+	dequeueLatencyMs, processLatencyMs tally.Timer
 }
 
 // hookHandles are the metrics of one before or after hook, or of all of them.
@@ -579,9 +592,10 @@ func (m *LocalMetrics) Matchmaker(tickets, activeTickets float64, processTime ti
 
 // Count presence events and time their processing.
 func (m *LocalMetrics) PresenceEvent(dequeueElapsed, processElapsed time.Duration) {
-	m.PrometheusScope.Counter("presence_event_count").Inc(1)
-	m.PrometheusScope.Timer("presence_event_dequeue_latency_ms").Record(dequeueElapsed)
-	m.PrometheusScope.Timer("presence_event_process_latency_ms").Record(processElapsed)
+	h := m.presenceMetrics()
+	h.count.Inc(1)
+	h.dequeueLatencyMs.Record(dequeueElapsed)
+	h.processLatencyMs.Record(processElapsed)
 }
 
 func (m *LocalMetrics) StorageWriteRejectCount(tags map[string]string, delta int64) {

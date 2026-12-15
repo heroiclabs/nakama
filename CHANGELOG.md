@@ -5,7 +5,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 
 [Unreleased]
 ### Changed
-- Lower CPU and allocation overhead when recording metrics for real-time messages and API, RPC and hook calls. Reported metrics are unchanged.
+- Lower CPU and allocation overhead when recording metrics for real-time messages, presence events, and API, RPC and hook calls. Reported metrics are unchanged.
 
 ### Fixed
 - Fix startup errors for invalid `runtime.lua_max_count` and `runtime.js_max_count` values reporting the minimum count instead of the configured maximum.
