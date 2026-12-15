@@ -1043,7 +1043,7 @@ func (s *SatoriClient) ConsoleMessageTemplatesList(ctx context.Context, in *cons
 	}
 
 	var out console.Template_ListResponse
-	if err = protojson.Unmarshal(resBody, &out); err != nil {
+	if err = (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal(resBody, &out); err != nil {
 		return nil, err
 	}
 
