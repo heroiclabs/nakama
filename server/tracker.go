@@ -17,6 +17,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	syncAtomic "sync/atomic"
 	"time"
@@ -855,11 +856,7 @@ func (t *LocalTracker) ListPresenceIDByStream(stream PresenceStream) []*Presence
 		t.RUnlock()
 		return []*PresenceID{}
 	}
-	ps := make([]*PresenceID, 0, len(byStream))
-	for pc := range byStream {
-		pid := pc.ID
-		ps = append(ps, &pid)
-	}
+	ps := appendPresenceIDs(make([]*PresenceID, 0, len(byStream)), byStream)
 	t.RUnlock()
 	return ps
 }
@@ -875,13 +872,19 @@ func (t *LocalTracker) ListPresenceIDByStreams(fill map[PresenceStream][]*Presen
 		if !anyTracked {
 			continue
 		}
-		for pc := range byStream {
-			pid := pc.ID
-			presences = append(presences, &pid)
-		}
-		fill[stream] = presences
+		fill[stream] = appendPresenceIDs(presences, byStream)
 	}
 	t.RUnlock()
+}
+
+func appendPresenceIDs(ps []*PresenceID, byStream map[presenceCompact]*Presence) []*PresenceID {
+	ps = slices.Grow(ps, len(byStream))
+	ids := make([]PresenceID, 0, len(byStream))
+	for pc := range byStream {
+		ids = append(ids, pc.ID)
+		ps = append(ps, &ids[len(ids)-1])
+	}
+	return ps
 }
 
 func (t *LocalTracker) queueEvent(joins, leaves []*Presence) {
