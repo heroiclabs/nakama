@@ -426,12 +426,19 @@ func (m *LocalMatchmaker) Process() {
 	activeIndexCount = len(m.activeIndexes)
 	indexCount = len(m.indexes)
 
-	activeIndexesCopy := make(map[string]*MatchmakerIndex, activeIndexCount)
-	maps.Copy(activeIndexesCopy, m.activeIndexes)
+	var activeIndexesCopy map[string]*MatchmakerIndex
 	var oldestTicketCreatedAt int64
-	indexesCopy := make(map[string]*MatchmakerIndex, indexCount)
+	var indexesCopy map[string]*MatchmakerIndex
+	if activeIndexCount > 0 {
+		activeIndexesCopy = make(map[string]*MatchmakerIndex, activeIndexCount)
+		maps.Copy(activeIndexesCopy, m.activeIndexes)
+
+		indexesCopy = make(map[string]*MatchmakerIndex, indexCount)
+	}
 	for ticket, index := range m.indexes {
-		indexesCopy[ticket] = index
+		if activeIndexCount > 0 {
+			indexesCopy[ticket] = index
+		}
 		if oldestTicketCreatedAt == 0 || index.CreatedAt < oldestTicketCreatedAt {
 			oldestTicketCreatedAt = index.CreatedAt
 		}

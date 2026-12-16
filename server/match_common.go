@@ -50,7 +50,9 @@ func IterateBlugeMatches(dmi search.DocumentMatchIterator, loadFields map[string
 	dm, err := dmi.Next()
 	for dm != nil && err == nil {
 		var bm blugeMatch
-		bm.Fields = make(map[string]any)
+		if len(loadFields) > 0 {
+			bm.Fields = make(map[string]any)
+		}
 		err = dm.VisitStoredFields(func(field string, value []byte) bool {
 			if field == "_id" {
 				bm.ID = string(value)
