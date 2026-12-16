@@ -8,6 +8,7 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 - Lower CPU and allocation overhead when recording metrics for real-time messages, presence events, and API, RPC and hook calls. Reported metrics are unchanged.
 - Lower CPU and allocation overhead when processing real-time messages.
 - Fewer allocations when sending messages to streams, matches and notification recipients.
+- Faster Go, Lua and JavaScript runtime function calls.
 - Relayed match data sent to specific presences now only requires a valid session ID; the user ID is ignored.
 
 ### Fixed
