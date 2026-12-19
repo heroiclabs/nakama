@@ -1300,7 +1300,8 @@ func (n *RuntimeJavascriptNakamaModule) md5Hash(r *goja.Runtime) func(goja.Funct
 	return func(f goja.FunctionCall) goja.Value {
 		input := getJsString(r, f.Argument(0))
 
-		hash := fmt.Sprintf("%x", md5.Sum([]byte(input)))
+		sum := md5.Sum([]byte(input))
+		hash := hex.EncodeToString(sum[:])
 
 		return r.ToValue(hash)
 	}
@@ -1315,7 +1316,8 @@ func (n *RuntimeJavascriptNakamaModule) sha256Hash(r *goja.Runtime) func(goja.Fu
 	return func(f goja.FunctionCall) goja.Value {
 		input := getJsString(r, f.Argument(0))
 
-		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
+		sum := sha256.Sum256([]byte(input))
+		hash := hex.EncodeToString(sum[:])
 
 		return r.ToValue(hash)
 	}

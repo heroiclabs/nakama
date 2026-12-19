@@ -157,12 +157,58 @@ func NewSocketWsAcceptor(logger *zap.Logger, config Config, sessionRegistry Sess
 // internal timeouts expire.
 type wsHijackResponseWriter struct {
 	http.ResponseWriter
+	wroteHeader     bool
 	readBufferSize  int
 	writeBufferSize int
 
 	// The connection to close when aborting. For TLS this is the connection underneath, so an abort never waits to
 	// send a TLS close notification to a client that is likely not reading.
 	abortConn net.Conn
+}
+
+var wsExactHeaderKeys = [...]struct{ canonical, exact string }{
+	{"Sec-Websocket-Accept", "Sec-WebSocket-Accept"},
+	{"Sec-Websocket-Protocol", "Sec-WebSocket-Protocol"},
+	{"Sec-Websocket-Extensions", "Sec-WebSocket-Extensions"},
+}
+
+func (w *wsHijackResponseWriter) WriteHeader(statusCode int) {
+	var changed bool
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		h := w.Header()
+
+		// Check exact casing on certain header keys.
+		for _, headerKey := range wsExactHeaderKeys {
+			if vals, ok := h[headerKey.canonical]; ok {
+				delete(h, headerKey.canonical)
+				// Direct map assignment bypasses CanonicalMIMEHeaderKey
+				h[headerKey.exact] = vals
+				changed = true
+			}
+		}
+	}
+
+	w.ResponseWriter.WriteHeader(statusCode)
+
+	// If needed, put the canonical keys back in.
+	if changed {
+		h := w.Header()
+		for _, headerKey := range wsExactHeaderKeys {
+			if vals, ok := h[headerKey.exact]; ok {
+				delete(h, headerKey.exact)
+				// Direct map assignment bypasses CanonicalMIMEHeaderKey
+				h[headerKey.canonical] = vals
+			}
+		}
+	}
+}
+
+func (w *wsHijackResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 // Unwrap lets http.ResponseController reach the original http.ResponseWriter.

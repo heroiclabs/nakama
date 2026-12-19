@@ -101,7 +101,7 @@ func (m *LocalMatchmaker) processDefault(activeIndexCount int, activeIndexesCopy
 			continue
 		}
 
-		blugeMatches, err := IterateBlugeMatches(result, map[string]struct{}{}, m.logger)
+		blugeMatches, err := IterateBlugeMatches(result, nil, m.logger)
 		if err != nil {
 			_ = indexReader.Close()
 			m.logger.Error("error iterating search results", zap.Error(err))
@@ -404,7 +404,7 @@ func (m *LocalMatchmaker) processOverride(activeIndexesCopy map[string]*Matchmak
 			continue
 		}
 
-		blugeMatches, err := IterateBlugeMatches(result, map[string]struct{}{}, m.logger)
+		blugeMatches, err := IterateBlugeMatches(result, nil, m.logger)
 		if err != nil {
 			_ = indexReader.Close()
 			m.logger.Error("error iterating search results", zap.Error(err))
@@ -605,21 +605,7 @@ func (m *LocalMatchmaker) processCustom(indexesCopy map[string]*MatchmakerIndex)
 		entries = append(entries, index.Entries...)
 	}
 
-	matchedEntries := m.runtime.matchmakerProcessorFunction(m.ctx, entries)
-
-	// Allow the custom function to determine which of the matches should be formed. All others will be discarded.
-	var selectedTickets = map[string]string{}
-	// Mark tickets as unavailable for further use in this process iteration.
-	for _, matchedEntry := range matchedEntries {
-		for _, ticket := range matchedEntry {
-			if _, found := selectedTickets[ticket.Ticket]; found {
-				continue
-			}
-			selectedTickets[ticket.Ticket] = ticket.Ticket
-		}
-	}
-
-	return matchedEntries
+	return m.runtime.matchmakerProcessorFunction(m.ctx, entries)
 }
 
 func combineIndexes(from []*MatchmakerIndex, min, max int) <-chan []*MatchmakerIndex {

@@ -323,7 +323,7 @@ func (r *LocalMatchRegistry) RemoveMatch(id uuid.UUID, stream PresenceStream) {
 
 	r.tracker.UntrackByStream(stream)
 
-	idStr := fmt.Sprintf("%v.%v", id.String(), r.node)
+	idStr := nodeQualifiedID(id, r.node)
 	r.pendingUpdatesMutex.Lock()
 	r.pendingUpdates[idStr] = nil
 	r.pendingUpdatesMutex.Unlock()
@@ -348,7 +348,7 @@ func (r *LocalMatchRegistry) UpdateMatchLabel(id uuid.UUID, tickRate int, handle
 	// Doesn't matter if this is not JSON.
 	_ = json.Unmarshal([]byte(label), &labelJSON)
 
-	idStr := fmt.Sprintf("%v.%v", id.String(), r.node)
+	idStr := nodeQualifiedID(id, r.node)
 	entry := &MatchIndexEntry{
 		Node:        r.node,
 		Label:       labelJSON,
@@ -366,7 +366,7 @@ func (r *LocalMatchRegistry) UpdateMatchLabel(id uuid.UUID, tickRate int, handle
 }
 
 func (r *LocalMatchRegistry) ClearMatchLabel(id uuid.UUID, node string) error {
-	idStr := fmt.Sprintf("%v.%v", id.String(), node)
+	idStr := nodeQualifiedID(id, node)
 	r.pendingUpdatesMutex.Lock()
 	r.pendingUpdates[idStr] = nil
 	r.pendingUpdatesMutex.Unlock()
@@ -640,7 +640,7 @@ func (r *LocalMatchRegistry) ListMatches(ctx context.Context, limit int, authori
 		}
 
 		results = append(results, &api.Match{
-			MatchId:       fmt.Sprintf("%v.%v", stream.Subject.String(), stream.Label),
+			MatchId:       nodeQualifiedID(stream.Subject, stream.Label),
 			Authoritative: false,
 			Label:         label,
 			Size:          size,

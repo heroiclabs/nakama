@@ -93,7 +93,7 @@ func NewRuntimeJavascriptMatchCore(logger *zap.Logger, module string, db *sql.DB
 
 	ctx := NewRuntimeJsInitContext(runtime, node, version, config.GetRuntime().Environment)
 	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MODE, RuntimeExecutionModeMatch)
-	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MATCH_ID, fmt.Sprintf("%v.%v", id.String(), node))
+	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MATCH_ID, nodeQualifiedID(id, node))
 	_ = ctx.Set(__RUNTIME_JAVASCRIPT_CTX_MATCH_NODE, node)
 
 	initFn, ok := goja.AssertFunction(runtime.Get(matchHandlers.initFn))
@@ -144,7 +144,7 @@ func NewRuntimeJavascriptMatchCore(logger *zap.Logger, module string, db *sql.DB
 		id:         id,
 		node:       node,
 		stopped:    stopped,
-		idStr:      fmt.Sprintf("%v.%v", id.String(), node),
+		idStr:      nodeQualifiedID(id, node),
 		module:     module,
 		createTime: time.Now().UTC().UnixNano() / int64(time.Millisecond),
 		stream: PresenceStream{

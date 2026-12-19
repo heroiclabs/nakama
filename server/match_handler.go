@@ -17,7 +17,6 @@ package server
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/gofrs/uuid/v5"
@@ -147,7 +146,7 @@ func NewMatchHandler(logger *zap.Logger, config Config, sessionRegistry SessionR
 
 		ID:    id,
 		Node:  node,
-		IDStr: fmt.Sprintf("%v.%v", id.String(), node),
+		IDStr: nodeQualifiedID(id, node),
 		Stream: PresenceStream{
 			Mode:    StreamModeMatchAuthoritative,
 			Subject: id,

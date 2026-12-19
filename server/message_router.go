@@ -15,6 +15,7 @@
 package server
 
 import (
+	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/rtapi"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -52,7 +53,15 @@ func NewLocalMessageRouter(sessionRegistry SessionRegistry, tracker Tracker, pro
 }
 
 func (r *LocalMessageRouter) SendToPresenceIDs(logger *zap.Logger, presenceIDs []*PresenceID, envelope *rtapi.Envelope, reliable bool) {
-	if len(presenceIDs) == 0 {
+	sendToSessions(r, logger, presenceIDs, func(pid *PresenceID) uuid.UUID { return pid.SessionID }, envelope, reliable)
+}
+
+func (r *LocalMessageRouter) SendToStream(logger *zap.Logger, stream PresenceStream, envelope *rtapi.Envelope, reliable bool) {
+	sendToSessions(r, logger, r.tracker.ListLocalSessionIDByStream(stream), func(id uuid.UUID) uuid.UUID { return id }, envelope, reliable)
+}
+
+func sendToSessions[T any](r *LocalMessageRouter, logger *zap.Logger, recipients []T, sessionIDOf func(T) uuid.UUID, envelope *rtapi.Envelope, reliable bool) {
+	if len(recipients) == 0 {
 		return
 	}
 
@@ -60,10 +69,11 @@ func (r *LocalMessageRouter) SendToPresenceIDs(logger *zap.Logger, presenceIDs [
 	var payloadProtobuf []byte
 	var payloadJSON []byte
 
-	for _, presenceID := range presenceIDs {
-		session := r.sessionRegistry.Get(presenceID.SessionID)
+	for _, recipient := range recipients {
+		sessionID := sessionIDOf(recipient)
+		session := r.sessionRegistry.Get(sessionID)
 		if session == nil {
-			logger.Debug("No session to route to", zap.String("sid", presenceID.SessionID.String()))
+			logger.Debug("No session to route to", zap.String("sid", sessionID.String()))
 			continue
 		}
 
@@ -94,14 +104,9 @@ func (r *LocalMessageRouter) SendToPresenceIDs(logger *zap.Logger, presenceIDs [
 			err = session.SendBytes(payloadJSON, reliable)
 		}
 		if err != nil {
-			logger.Error("Failed to route message", zap.String("sid", presenceID.SessionID.String()), zap.Error(err))
+			logger.Error("Failed to route message", zap.String("sid", sessionID.String()), zap.Error(err))
 		}
 	}
-}
-
-func (r *LocalMessageRouter) SendToStream(logger *zap.Logger, stream PresenceStream, envelope *rtapi.Envelope, reliable bool) {
-	presenceIDs := r.tracker.ListPresenceIDByStream(stream)
-	r.SendToPresenceIDs(logger, presenceIDs, envelope, reliable)
 }
 
 func (r *LocalMessageRouter) SendDeferred(logger *zap.Logger, messages []*DeferredMessage) {

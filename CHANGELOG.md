@@ -5,6 +5,21 @@ The format is based on [keep a changelog](http://keepachangelog.com) and this pr
 
 [Unreleased]
 
+## [3.43.1] - 2026-12-19
+### Changed
+- Lower CPU and allocation overhead when recording metrics for real-time messages, presence events, and API, RPC and hook calls. Reported metrics are unchanged.
+- Lower CPU and allocation overhead when processing real-time messages.
+- Fewer allocations when sending messages to streams, matches and notification recipients.
+- Faster Go, Lua and JavaScript runtime function calls.
+- Relayed match data sent to specific presences now only requires a valid session ID; the user ID is ignored.
+
+### Fixed
+- Fix startup errors for invalid `runtime.lua_max_count` and `runtime.js_max_count` values reporting the minimum count instead of the configured maximum.
+- Include `party` settings and config file paths in the console config view.
+- Fix a server crash when a Fleet Manager create callback registered as `nil` is invoked.
+- Fix server startup failing when `socket.address` or `console.address` is set to an IPv6 address.
+- Return WebSocket headers with correct casing.
+
 ## [3.43.0] - 2026-12-14
 ### Added
 - Add `socket.processing_timeout_ms` to limit how long a single real-time message may take to process, including its before and after hooks and RPC functions. Defaults to 10 seconds.

@@ -15,6 +15,7 @@
 package server
 
 import (
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -85,5 +86,114 @@ func TestPipelineMatchJoinToken(t *testing.T) {
 	case reason := <-server.ended:
 		t.Fatalf("session ended: %q", reason)
 	default:
+	}
+}
+
+func TestPipelineMatchDataSendRelayedTargets(t *testing.T) {
+	presence := func(s *routedTestSession) *rtapi.UserPresence {
+		return &rtapi.UserPresence{UserId: s.uid.String(), SessionId: s.id.String()}
+	}
+	// a sends, b and c are the other members of the match, outsider is connected but not in the match.
+	type sessions struct{ a, b, c, outsider *routedTestSession }
+
+	tests := []struct {
+		name      string
+		sender    func(s sessions) *routedTestSession
+		targets   func(s sessions) []*rtapi.UserPresence
+		wantOK    bool
+		receivers func(s sessions) []*routedTestSession
+	}{
+		{
+			name:      "no targets sends to everyone but the sender",
+			targets:   func(s sessions) []*rtapi.UserPresence { return nil },
+			wantOK:    true,
+			receivers: func(s sessions) []*routedTestSession { return []*routedTestSession{s.b, s.c} },
+		},
+		{
+			name:      "only listed targets receive",
+			targets:   func(s sessions) []*rtapi.UserPresence { return []*rtapi.UserPresence{presence(s.b)} },
+			wantOK:    true,
+			receivers: func(s sessions) []*routedTestSession { return []*routedTestSession{s.b} },
+		},
+		{
+			name:      "sender receives when listed",
+			targets:   func(s sessions) []*rtapi.UserPresence { return []*rtapi.UserPresence{presence(s.b), presence(s.a)} },
+			wantOK:    true,
+			receivers: func(s sessions) []*routedTestSession { return []*routedTestSession{s.a, s.b} },
+		},
+		{
+			name: "targets outside the match are skipped",
+			targets: func(s sessions) []*rtapi.UserPresence {
+				return []*rtapi.UserPresence{presence(s.outsider), presence(s.c)}
+			},
+			wantOK:    true,
+			receivers: func(s sessions) []*routedTestSession { return []*routedTestSession{s.c} },
+		},
+		{
+			name: "user ID is not needed",
+			targets: func(s sessions) []*rtapi.UserPresence {
+				return []*rtapi.UserPresence{{SessionId: s.b.id.String()}, {UserId: "not-a-uuid", SessionId: s.c.id.String()}}
+			},
+			wantOK:    true,
+			receivers: func(s sessions) []*routedTestSession { return []*routedTestSession{s.b, s.c} },
+		},
+		{
+			name: "malformed session ID drops the message",
+			targets: func(s sessions) []*rtapi.UserPresence {
+				return []*rtapi.UserPresence{presence(s.b), {UserId: s.c.uid.String(), SessionId: "not-a-uuid"}}
+			},
+			wantOK: false,
+		},
+		{
+			name:    "sender outside the match is ignored",
+			sender:  func(s sessions) *routedTestSession { return s.outsider },
+			targets: func(s sessions) []*rtapi.UserPresence { return []*rtapi.UserPresence{presence(s.b)} },
+			wantOK:  false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			setup := newRoutedTestSetup(t)
+			pipeline := NewPipeline(logger, cfg, nil, protojsonMarshaler, protojsonUnmarshaler, setup.sessionRegistry, nil, nil, nil, nil, setup.tracker, setup.router, nil, metrics)
+			matchID := uuid.Must(uuid.NewV4())
+			matchStream := PresenceStream{Mode: StreamModeMatchRelayed, Subject: matchID}
+			s := sessions{
+				a:        setup.track(t, matchStream),
+				b:        setup.track(t, matchStream),
+				c:        setup.track(t, matchStream),
+				outsider: setup.track(t, PresenceStream{Mode: StreamModeMatchRelayed, Subject: uuid.Must(uuid.NewV4())}),
+			}
+			sender := s.a
+			if tc.sender != nil {
+				sender = tc.sender(s)
+			}
+
+			ok, _ := pipeline.matchDataSend(t.Context(), logger, sender, &rtapi.Envelope{Message: &rtapi.Envelope_MatchDataSend{MatchDataSend: &rtapi.MatchDataSend{
+				MatchId:   matchID.String() + ".",
+				OpCode:    7,
+				Data:      []byte("payload"),
+				Presences: tc.targets(s),
+			}}})
+			assert.Equal(t, tc.wantOK, ok)
+
+			var receivers []*routedTestSession
+			if tc.receivers != nil {
+				receivers = tc.receivers(s)
+			}
+			for name, session := range map[string]*routedTestSession{"a": s.a, "b": s.b, "c": s.c, "outsider": s.outsider} {
+				if !slices.Contains(receivers, session) {
+					assert.Empty(t, session.messages, "session %s should receive nothing", name)
+					continue
+				}
+				require.Len(t, session.messages, 1, "session %s", name)
+				data := session.messages[0].GetMatchData()
+				require.NotNil(t, data, "session %s got %v", name, session.messages[0])
+				assert.Equal(t, matchID.String()+".", data.MatchId)
+				assert.Equal(t, int64(7), data.OpCode)
+				assert.Equal(t, []byte("payload"), data.Data)
+				assert.Equal(t, sender.id.String(), data.Presence.SessionId)
+			}
+		})
 	}
 }

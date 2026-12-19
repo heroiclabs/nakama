@@ -16,7 +16,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -67,7 +66,7 @@ type PartyHandler struct {
 }
 
 func NewPartyHandler(logger *zap.Logger, partyRegistry PartyRegistry, matchmaker Matchmaker, tracker Tracker, streamManager StreamManager, router MessageRouter, id uuid.UUID, node string, open bool, maxSize int, presence *rtapi.UserPresence) *PartyHandler {
-	idStr := fmt.Sprintf("%v.%v", id.String(), node)
+	idStr := nodeQualifiedID(id, node)
 	ctx, ctxCancelFn := context.WithCancel(context.Background())
 
 	stream := PresenceStream{Mode: StreamModeParty, Subject: id, Label: node}

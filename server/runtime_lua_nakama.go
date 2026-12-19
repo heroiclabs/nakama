@@ -1665,7 +1665,8 @@ func (n *RuntimeLuaNakamaModule) md5Hash(l *lua.LState) int {
 		return 0
 	}
 
-	hash := fmt.Sprintf("%x", md5.Sum([]byte(input)))
+	sum := md5.Sum([]byte(input))
+	hash := hex.EncodeToString(sum[:])
 
 	l.Push(lua.LString(hash))
 	return 1
@@ -1683,7 +1684,8 @@ func (n *RuntimeLuaNakamaModule) sha256Hash(l *lua.LState) int {
 		return 0
 	}
 
-	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(input)))
+	sum := sha256.Sum256([]byte(input))
+	hash := hex.EncodeToString(sum[:])
 
 	l.Push(lua.LString(hash))
 	return 1

@@ -20,46 +20,68 @@ import (
 	"github.com/heroiclabs/nakama-common/runtime"
 )
 
-// ignore warnings about strings being used as ctx keys
-//
-//nolint:staticcheck
+type runtimeGoContext struct {
+	context.Context
+	n    int
+	keys [15]string
+	vals [15]any
+}
+
+func (c *runtimeGoContext) set(key string, value any) {
+	c.keys[c.n] = key
+	c.vals[c.n] = value
+	c.n++
+}
+
+func (c *runtimeGoContext) Value(key any) any {
+	if k, ok := key.(string); ok {
+		for i := 0; i < c.n; i++ {
+			if c.keys[i] == k {
+				return c.vals[i]
+			}
+		}
+	}
+	return c.Context.Value(key)
+}
+
 func NewRuntimeGoContext(ctx context.Context, node, version string, env map[string]string, mode RuntimeExecutionMode, headers, queryParams map[string][]string, traceID string, sessionExpiry int64, userID, username string, vars map[string]string, sessionID, clientIP, clientPort, lang string) context.Context {
-	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_ENV, env)
-	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_MODE, mode.String())
-	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_NODE, node)
-	ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_VERSION, version)
+	c := &runtimeGoContext{Context: ctx}
+	c.set(runtime.RUNTIME_CTX_ENV, env)
+	c.set(runtime.RUNTIME_CTX_MODE, mode.String())
+	c.set(runtime.RUNTIME_CTX_NODE, node)
+	c.set(runtime.RUNTIME_CTX_VERSION, version)
 
 	if headers != nil {
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_HEADERS, headers)
+		c.set(runtime.RUNTIME_CTX_HEADERS, headers)
 	}
 	if queryParams != nil {
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_QUERY_PARAMS, queryParams)
+		c.set(runtime.RUNTIME_CTX_QUERY_PARAMS, queryParams)
 	}
 
 	if userID != "" {
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_USER_ID, userID)
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_USERNAME, username)
+		c.set(runtime.RUNTIME_CTX_USER_ID, userID)
+		c.set(runtime.RUNTIME_CTX_USERNAME, username)
 		if vars != nil {
-			ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_VARS, vars)
+			c.set(runtime.RUNTIME_CTX_VARS, vars)
 		}
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_USER_SESSION_EXP, sessionExpiry)
+		c.set(runtime.RUNTIME_CTX_USER_SESSION_EXP, sessionExpiry)
 		if sessionID != "" {
-			ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_SESSION_ID, sessionID)
+			c.set(runtime.RUNTIME_CTX_SESSION_ID, sessionID)
 			// Lang is never reported without session ID.
-			ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_LANG, lang)
+			c.set(runtime.RUNTIME_CTX_LANG, lang)
 		}
 	}
 
 	if clientIP != "" {
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_CLIENT_IP, clientIP)
+		c.set(runtime.RUNTIME_CTX_CLIENT_IP, clientIP)
 	}
 	if clientPort != "" {
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_CLIENT_PORT, clientPort)
+		c.set(runtime.RUNTIME_CTX_CLIENT_PORT, clientPort)
 	}
 
 	if traceID != "" {
-		ctx = context.WithValue(ctx, runtime.RUNTIME_CTX_TRACE_ID, traceID)
+		c.set(runtime.RUNTIME_CTX_TRACE_ID, traceID)
 	}
 
-	return ctx
+	return c
 }

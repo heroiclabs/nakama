@@ -218,7 +218,7 @@ func (p *LocalPartyRegistry) Create(open, hidden bool, maxSize int, presence *rt
 	count := p.partyCount.Inc()
 	p.metrics.GaugeParties(float64(count))
 
-	idStr := fmt.Sprintf("%v.%v", id.String(), p.node)
+	idStr := nodeQualifiedID(id, p.node)
 	entry := &PartyIndexEntry{
 		Id:          idStr,
 		Node:        p.node,
@@ -237,7 +237,7 @@ func (p *LocalPartyRegistry) Create(open, hidden bool, maxSize int, presence *rt
 }
 
 func (p *LocalPartyRegistry) Delete(id uuid.UUID) {
-	idStr := fmt.Sprintf("%v.%v", id.String(), p.node)
+	idStr := nodeQualifiedID(id, p.node)
 	p.pendingUpdatesMutex.Lock()
 	p.pendingUpdates[idStr] = nil
 	p.pendingUpdatesMutex.Unlock()
@@ -410,7 +410,7 @@ func (p *LocalPartyRegistry) LabelUpdate(id uuid.UUID, node, label string, open,
 		return ErrPartyHiddenNonEmptyLabel
 	}
 
-	idStr := fmt.Sprintf("%v.%v", id.String(), node)
+	idStr := nodeQualifiedID(id, node)
 
 	if label == "" {
 		label = "{}"

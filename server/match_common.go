@@ -26,8 +26,15 @@ import (
 	"github.com/blugelabs/bluge/search/similarity"
 	segment "github.com/blugelabs/bluge_segment_api"
 	queryStr "github.com/blugelabs/query_string"
+	"github.com/gofrs/uuid/v5"
 	"go.uber.org/zap"
 )
+
+// nodeQualifiedID returns the client-facing match or party ID: the UUID, a ".", then the node name.
+// Relayed matches have no node, so their IDs end with the ".".
+func nodeQualifiedID(id uuid.UUID, node string) string {
+	return id.String() + "." + node
+}
 
 type blugeMatch struct {
 	ID     string
@@ -43,7 +50,9 @@ func IterateBlugeMatches(dmi search.DocumentMatchIterator, loadFields map[string
 	dm, err := dmi.Next()
 	for dm != nil && err == nil {
 		var bm blugeMatch
-		bm.Fields = make(map[string]any)
+		if len(loadFields) > 0 {
+			bm.Fields = make(map[string]any)
+		}
 		err = dm.VisitStoredFields(func(field string, value []byte) bool {
 			if field == "_id" {
 				bm.ID = string(value)

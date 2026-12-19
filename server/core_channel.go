@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -594,7 +595,7 @@ func StreamToChannelId(stream PresenceStream) (string, error) {
 		subcontext = stream.Subcontext.String()
 	}
 
-	return fmt.Sprintf("%v.%v.%v.%v", stream.Mode, subject, subcontext, stream.Label), nil
+	return strconv.Itoa(int(stream.Mode)) + "." + subject + "." + subcontext + "." + stream.Label, nil
 }
 
 func BuildChannelId(ctx context.Context, logger *zap.Logger, db *sql.DB, userID uuid.UUID, target string, chanType rtapi.ChannelJoin_Type) (string, PresenceStream, error) {

@@ -16,14 +16,13 @@ package server
 
 import (
 	"net"
-	"sync"
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/runtime"
 )
 
 type LocalFmCallbackHandler struct {
-	callbackRegistry sync.Map
+	callbackRegistry MapOf[string, runtime.FmCreateCallbackFn]
 	idGenerator      uuid.Generator
 
 	nodeHash [6]byte
@@ -36,8 +35,7 @@ func NewLocalFmCallbackHandler(config Config) runtime.FmCallbackHandler {
 	})
 
 	return &LocalFmCallbackHandler{
-		callbackRegistry: sync.Map{},
-		idGenerator:      callbackIdGen,
+		idGenerator: callbackIdGen,
 
 		nodeHash: hash,
 	}
@@ -57,6 +55,5 @@ func (fch *LocalFmCallbackHandler) InvokeCallback(callbackId string, status runt
 		return
 	}
 
-	fn := callback.(runtime.FmCreateCallbackFn)
-	fn(status, instanceInfo, sessionInfo, metadata, err)
+	callback(status, instanceInfo, sessionInfo, metadata, err)
 }
