@@ -137,16 +137,16 @@ func accept(w http.ResponseWriter, r *http.Request, opts *AcceptOptions) (_ *Con
 	w.Header().Set("Connection", "Upgrade")
 
 	key := r.Header.Get("Sec-WebSocket-Key")
-	w.Header().Set("Sec-WebSocket-Accept", secWebSocketAccept(key))
+	w.Header()["Sec-WebSocket-Accept"] = []string{secWebSocketAccept(key)}
 
 	subproto := selectSubprotocol(r, opts.Subprotocols)
 	if subproto != "" {
-		w.Header().Set("Sec-WebSocket-Protocol", subproto)
+		w.Header()["Sec-WebSocket-Protocol"] = []string{subproto}
 	}
 
 	copts, ok := selectDeflate(websocketExtensions(r.Header), opts.CompressionMode)
 	if ok {
-		w.Header().Set("Sec-WebSocket-Extensions", copts.String())
+		w.Header()["Sec-WebSocket-Extensions"] = []string{copts.String()}
 	}
 
 	w.WriteHeader(http.StatusSwitchingProtocols)
