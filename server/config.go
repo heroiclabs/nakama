@@ -59,6 +59,7 @@ type Config interface {
 	GetMFA() *MFAConfig
 	GetParty() *PartyConfig
 	GetLimit() int
+	GetInsecureDefaults() bool
 
 	Clone() (Config, error)
 	GetRuntimeConfig() (runtime.Config, error)
@@ -146,6 +147,16 @@ func ParseArgs(logger *zap.Logger, args []string) Config {
 // maxResponseCompressionMinBytes caps the response compression minimum size settings. Responses are buffered up to
 // that size before deciding whether to compress them, and the buffers are pooled, so the cap bounds that memory.
 const maxResponseCompressionMinBytes = 1_048_576
+
+// Publicly known default secret values. The server refuses to start with any of them unless insecure_defaults is set.
+const (
+	defaultConsolePassword             = "password"
+	defaultConsoleSigningKey           = "defaultsigningkey"
+	defaultSocketServerKey             = "defaultkey"
+	defaultSessionEncryptionKey        = "defaultencryptionkey"
+	defaultSessionRefreshEncryptionKey = "defaultrefreshencryptionkey"
+	defaultRuntimeHTTPKey              = "defaulthttpkey"
+)
 
 func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 	// Fail fast on invalid values.
@@ -361,29 +372,35 @@ func ValidateConfig(logger *zap.Logger, c Config) map[string]string {
 		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "console.username"))
 		configWarnings["console.username"] = "Insecure default parameter value, change this for production!"
 	}
-	if c.GetConsole().Password == "password" {
-		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "console.password"))
-		configWarnings["console.password"] = "Insecure default parameter value, change this for production!"
+
+	// Secrets left at their publicly known default values allow anyone to forge session tokens, console sessions or
+	// runtime HTTP calls. Refuse to start unless the operator explicitly opts in for local development.
+	defaultSecrets := []struct {
+		param        string
+		value        string
+		defaultValue string
+	}{
+		{"console.password", c.GetConsole().Password, defaultConsolePassword},
+		{"console.signing_key", c.GetConsole().SigningKey, defaultConsoleSigningKey},
+		{"socket.server_key", c.GetSocket().ServerKey, defaultSocketServerKey},
+		{"session.encryption_key", c.GetSession().EncryptionKey, defaultSessionEncryptionKey},
+		{"session.refresh_encryption_key", c.GetSession().RefreshEncryptionKey, defaultSessionRefreshEncryptionKey},
+		{"runtime.http_key", c.GetRuntime().HTTPKey, defaultRuntimeHTTPKey},
 	}
-	if c.GetConsole().SigningKey == "defaultsigningkey" {
-		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "console.signing_key"))
-		configWarnings["console.signing_key"] = "Insecure default parameter value, change this for production!"
+	insecureParams := make([]string, 0, len(defaultSecrets))
+	for _, secret := range defaultSecrets {
+		if secret.value == secret.defaultValue {
+			insecureParams = append(insecureParams, secret.param)
+		}
 	}
-	if c.GetSocket().ServerKey == "defaultkey" {
-		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "socket.server_key"))
-		configWarnings["socket.server_key"] = "Insecure default parameter value, change this for production!"
-	}
-	if c.GetSession().EncryptionKey == "defaultencryptionkey" {
-		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "session.encryption_key"))
-		configWarnings["session.encryption_key"] = "Insecure default parameter value, change this for production!"
-	}
-	if c.GetSession().RefreshEncryptionKey == "defaultrefreshencryptionkey" {
-		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "session.refresh_encryption_key"))
-		configWarnings["session.refresh_encryption_key"] = "Insecure default parameter value, change this for production!"
-	}
-	if c.GetRuntime().HTTPKey == "defaulthttpkey" {
-		logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", "runtime.http_key"))
-		configWarnings["runtime.http_key"] = "Insecure default parameter value, change this for production!"
+	if len(insecureParams) > 0 {
+		if !c.GetInsecureDefaults() {
+			logger.Fatal("Insecure default parameter values must be changed, or set insecure_defaults to true for local development only", zap.Strings("param", insecureParams))
+		}
+		for _, param := range insecureParams {
+			logger.Warn("WARNING: insecure default parameter value, change this for production!", zap.String("param", param))
+			configWarnings[param] = "Insecure default parameter value, change this for production!"
+		}
 	}
 
 	// Log warnings for deprecated c parameters.
@@ -510,6 +527,7 @@ type config struct {
 	Storage          *StorageConfig     `yaml:"storage" json:"storage" usage:"Storage settings."`
 	MFA              *MFAConfig         `yaml:"mfa" json:"mfa" usage:"MFA settings."`
 	Party            *PartyConfig       `yaml:"party" json:"party" usage:"Party settings."`
+	InsecureDefaults bool               `yaml:"insecure_defaults" json:"insecure_defaults" usage:"Allow the server to start while secrets such as session.encryption_key are still set to their publicly known default values. Only for local development, never in production. Default false."`
 	Limit            int                `json:"-"` // Only used for migrate command.
 }
 
@@ -575,6 +593,7 @@ func (c *config) Clone() (Config, error) {
 		Storage:          c.Storage.Clone(),
 		MFA:              c.MFA.Clone(),
 		Party:            c.Party.Clone(),
+		InsecureDefaults: c.InsecureDefaults,
 		Limit:            c.Limit,
 	}
 
@@ -694,6 +713,10 @@ func (c *config) GetRuntimeConfig() (runtime.Config, error) {
 	}
 
 	return cn, nil
+}
+
+func (c *config) GetInsecureDefaults() bool {
+	return c.InsecureDefaults
 }
 
 func (c *config) GetLimit() int {
@@ -832,9 +855,9 @@ func (cfg *SessionConfig) Clone() *SessionConfig {
 
 func NewSessionConfig() *SessionConfig {
 	return &SessionConfig{
-		EncryptionKey:         "defaultencryptionkey",
+		EncryptionKey:         defaultSessionEncryptionKey,
 		TokenExpirySec:        60,
-		RefreshEncryptionKey:  "defaultrefreshencryptionkey",
+		RefreshEncryptionKey:  defaultSessionRefreshEncryptionKey,
 		RefreshTokenExpirySec: 3600,
 	}
 }
@@ -924,7 +947,7 @@ func (cfg *SocketConfig) Clone() (*SocketConfig, error) {
 
 func NewSocketConfig() *SocketConfig {
 	return &SocketConfig{
-		ServerKey:                   "defaultkey",
+		ServerKey:                   defaultSocketServerKey,
 		Port:                        7350,
 		Address:                     "",
 		Protocol:                    "tcp",
@@ -1202,7 +1225,7 @@ func NewRuntimeConfig() *RuntimeConfig {
 		Environment:        make(map[string]string),
 		Env:                make([]string, 0),
 		Path:               "",
-		HTTPKey:            "defaulthttpkey",
+		HTTPKey:            defaultRuntimeHTTPKey,
 		LuaMinCount:        16,
 		LuaMaxCount:        48,
 		LuaCallStackSize:   128,
@@ -1313,9 +1336,9 @@ func NewConsoleConfig() *ConsoleConfig {
 		WriteTimeoutMs:              60 * 1000,
 		IdleTimeoutMs:               300 * 1000,
 		Username:                    "admin",
-		Password:                    "password",
+		Password:                    defaultConsolePassword,
 		TokenExpirySec:              86400,
-		SigningKey:                  "defaultsigningkey",
+		SigningKey:                  defaultConsoleSigningKey,
 		ResponseCompressionMinBytes: 512,
 		MFA:                         NewMFAConfig(),
 		LoginAttemptMaxTrackedIps:   100_000,

@@ -49,7 +49,7 @@ import (
 
 var (
 	logger             = NewConsoleLogger(os.Stdout, true)
-	cfg                = NewConfig(logger)
+	cfg                = newTestConfig(logger)
 	protojsonMarshaler = &protojson.MarshalOptions{
 		UseProtoNames:   true,
 		UseEnumNumbers:  true,
@@ -62,6 +62,13 @@ var (
 	storageIdx, _ = NewLocalStorageIndex(logger, nil, &StorageConfig{DisableIndexOnly: false}, metrics)
 	_             = ValidateConfig(logger, cfg)
 )
+
+// newTestConfig returns the default config with insecure default secrets allowed, as tests run against them.
+func newTestConfig(logger *zap.Logger) *config {
+	c := NewConfig(logger)
+	c.InsecureDefaults = true
+	return c
+}
 
 type DummyMessageRouter struct{}
 
