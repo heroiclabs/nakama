@@ -4,6 +4,8 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Changed
+- The server now refuses to start while `session.encryption_key`, `session.refresh_encryption_key`, `socket.server_key`, `runtime.http_key`, `console.signing_key` or `console.password` is still set to its default value. Set the new `insecure_defaults` option to `true` to allow them for local development only.
 
 ## [3.43.1] - 2026-12-19
 ### Changed
