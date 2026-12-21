@@ -113,6 +113,11 @@ type MatchmakerIndex struct {
 	NumericProperties map[string]float64  `json:"-"`
 	ParsedQuery       bluge.Query         `json:"-"`
 	Entries           []*MatchmakerEntry  `json:"-"`
+
+	// Single-document reverse validation state, only populated when reverse matching precision is enabled.
+	// queryMatcher is nil if ParsedQuery cannot be evaluated in memory, evalDoc is nil if the ticket is not indexed.
+	queryMatcher matchmakerQueryMatcher
+	evalDoc      *matchmakerEvalDoc
 }
 
 type MatchmakerExtract struct {
@@ -682,6 +687,9 @@ func (m *LocalMatchmaker) Add(ctx context.Context, presences []*MatchmakerPresen
 		NumericProperties: numericProperties,
 		ParsedQuery:       parsedQuery,
 	}
+	if m.config.GetMatchmaker().RevPrecision {
+		index.queryMatcher = compileMatchmakerQueryMatcher(parsedQuery)
+	}
 
 	m.Lock()
 
@@ -714,6 +722,9 @@ func (m *LocalMatchmaker) Add(ctx context.Context, presences []*MatchmakerPresen
 			m.Unlock()
 			m.logger.Error("error mapping matchmaker index document", zap.Error(err))
 			return "", 0, runtime.ErrMatchmakerIndex
+		}
+		if m.config.GetMatchmaker().RevPrecision {
+			index.evalDoc = newMatchmakerEvalDoc(matchmakerIndexDoc)
 		}
 
 		if err := m.indexWriter.Update(bluge.Identifier(ticket), matchmakerIndexDoc); err != nil {
@@ -827,6 +838,10 @@ func (m *LocalMatchmaker) Insert(extracts []*MatchmakerExtract) error {
 			if err != nil {
 				m.logger.Error("error mapping matchmaker index document", zap.Error(err))
 				continue
+			}
+			if m.config.GetMatchmaker().RevPrecision {
+				index.queryMatcher = compileMatchmakerQueryMatcher(parsedQuery)
+				index.evalDoc = newMatchmakerEvalDoc(matchmakerIndexDoc)
 			}
 
 			batch.Insert(matchmakerIndexDoc)
@@ -1318,16 +1333,37 @@ func MapMatchmakerIndex(id string, in *MatchmakerIndex) (*bluge.Document, error)
 	return rv, nil
 }
 
-func validateMatch(ctx context.Context, revCache *MapOf[string, map[string]bool], r *bluge.Reader, fromTicketQuery bluge.Query, fromTicket, toTicket string) (bool, error) {
-	cache, found := revCache.Load(fromTicket)
+// validateMatch reports whether the "from" ticket's query matches the "to" ticket, caching the result. Both tickets
+// must be present in the reader's snapshot of the index.
+func validateMatch(ctx context.Context, revCache *MapOf[string, map[string]bool], r *bluge.Reader, from, to *MatchmakerIndex) (bool, error) {
+	cache, found := revCache.Load(from.Ticket)
 	if !found {
 		return false, nil
 	}
 
-	if cachedResult, seenBefore := cache[toTicket]; seenBefore {
+	if cachedResult, seenBefore := cache[to.Ticket]; seenBefore {
 		return cachedResult, nil
 	}
 
+	var valid bool
+	if from.queryMatcher != nil && to.evalDoc != nil {
+		// Evaluate the query against the single target document directly.
+		valid = from.queryMatcher(to.evalDoc)
+	} else {
+		// Fall back to an index search constrained to the target document.
+		var err error
+		valid, err = validateMatchSearch(ctx, r, from.ParsedQuery, to.Ticket)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	cache[to.Ticket] = valid
+
+	return valid, nil
+}
+
+func validateMatchSearch(ctx context.Context, r *bluge.Reader, fromTicketQuery bluge.Query, toTicket string) (bool, error) {
 	idQuery := bluge.NewTermQuery(toTicket).SetField("_id")
 
 	topQuery := bluge.NewBooleanQuery()
@@ -1339,9 +1375,5 @@ func validateMatch(ctx context.Context, revCache *MapOf[string, map[string]bool]
 		return false, err
 	}
 
-	valid := dmi.Aggregations().Count() == 1
-
-	cache[toTicket] = valid
-
-	return valid, nil
+	return dmi.Aggregations().Count() == 1, nil
 }
