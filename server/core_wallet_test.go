@@ -20,10 +20,12 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gofrs/uuid/v5"
 	"github.com/heroiclabs/nakama-common/runtime"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestUpdateWalletSingleUser(t *testing.T) {
@@ -575,4 +577,88 @@ func TestUpdateWalletRepeatedSingleUser(t *testing.T) {
 	assert.Contains(t, wallet, "value", "wallet did not contain value")
 	assert.IsType(t, float64(0), wallet["value"], "wallet value was not float64")
 	assert.Equal(t, float64(6), wallet["value"].(float64), "wallet value did not match")
+}
+
+// Each result of a batch reports the wallet as it was after that update, even if the batch updates a user repeatedly.
+func TestUpdateWalletsRepeatedUserResults(t *testing.T) {
+	db := NewDB(t)
+	defer db.Close()
+
+	userID := uuid.Must(uuid.NewV4())
+	InsertUser(t, db, userID)
+
+	results, err := UpdateWallets(context.Background(), logger, db, []*walletUpdate{
+		{UserID: userID, Changeset: map[string]int64{"coins": 10}, Metadata: "{}"},
+		{UserID: userID, Changeset: map[string]int64{"coins": 5}, Metadata: "{}"},
+	}, false)
+	require.NoError(t, err)
+	require.Len(t, results, 2)
+
+	assert.Equal(t, map[string]int64{}, results[0].Previous)
+	assert.Equal(t, map[string]int64{"coins": 10}, results[0].Updated)
+	assert.Equal(t, map[string]int64{"coins": 10}, results[1].Previous)
+	assert.Equal(t, map[string]int64{"coins": 15}, results[1].Updated)
+}
+
+// Updating a ledger item merges the given metadata into the stored metadata, and each runtime returns the updated item.
+func TestWalletLedgerUpdateReturnsUpdatedItem(t *testing.T) {
+	ctx := context.Background()
+	db := NewDB(t)
+	defer db.Close()
+
+	newLedgerItem := func(t *testing.T) (userID, itemID string) {
+		uid := uuid.Must(uuid.NewV4())
+		InsertUser(t, db, uid)
+		_, err := UpdateWallets(ctx, logger, db, []*walletUpdate{
+			{UserID: uid, Changeset: map[string]int64{"coins": 10}, Metadata: `{"reason":"quest"}`},
+		}, true)
+		require.NoError(t, err)
+		items, _, _, err := ListWalletLedger(ctx, logger, db, uid, nil, "", time.Time{}, time.Time{})
+		require.NoError(t, err)
+		require.Len(t, items, 1)
+		return uid.String(), items[0].ID
+	}
+
+	t.Run("go", func(t *testing.T) {
+		userID, itemID := newLedgerItem(t)
+		nk := NewRuntimeGoNakamaModule(logger, db, nil, cfg, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+
+		item, err := nk.WalletLedgerUpdate(ctx, itemID, map[string]any{"note": "checked"})
+		require.NoError(t, err)
+		assert.Equal(t, itemID, item.GetID())
+		assert.Equal(t, userID, item.GetUserID())
+		assert.Equal(t, map[string]int64{"coins": 10}, item.GetChangeset())
+		assert.Equal(t, map[string]any{"reason": "quest", "note": "checked"}, item.GetMetadata())
+	})
+
+	modules := map[string]map[string]string{
+		"lua": {"test": `
+local nk = require("nakama")
+nk.register_rpc(function(context, payload)
+	local item = nk.wallet_ledger_update(payload, { note = "checked" })
+	return nk.json_encode({ id = item.id, userId = item.user_id, changeset = item.changeset, metadata = item.metadata })
+end, "ledger_update")`},
+		"javascript": {"index.js": `
+function ledgerUpdate(ctx, logger, nk, payload) {
+  var item = nk.walletLedgerUpdate(payload, { note: "checked" });
+  return JSON.stringify({ id: item.id, userId: item.userId, changeset: item.changeset, metadata: item.metadata });
+}
+
+function InitModule(ctx, logger, nk, initializer) {
+  initializer.registerRpc("ledger_update", ledgerUpdate);
+}`},
+	}
+	for name, module := range modules {
+		t.Run(name, func(t *testing.T) {
+			userID, itemID := newLedgerItem(t)
+			rt, _, err := runtimeWithModules(t, module)
+			require.NoError(t, err)
+			fn := rt.Rpc("ledger_update")
+			require.NotNil(t, fn)
+
+			result, err, _ := fn(ctx, nil, nil, "", "", "", nil, 0, "", "", "", "", itemID)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"id":%q,"userId":%q,"changeset":{"coins":10},"metadata":{"reason":"quest","note":"checked"}}`, itemID, userID), result)
+		})
+	}
 }
