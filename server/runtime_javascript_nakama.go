@@ -4796,7 +4796,7 @@ func (n *RuntimeJavascriptNakamaModule) walletLedgerUpdate(r *goja.Runtime) func
 			"userId":     item.UserID,
 			"createTime": item.CreateTime,
 			"updateTime": item.UpdateTime,
-			"changeset":  metadata,
+			"changeset":  item.Changeset,
 			"metadata":   item.Metadata,
 		})
 	}

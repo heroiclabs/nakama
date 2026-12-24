@@ -6210,7 +6210,7 @@ func (n *RuntimeLuaNakamaModule) walletLedgerUpdate(l *lua.LState) int {
 	changesetTable := RuntimeLuaConvertMapInt64(l, item.Changeset)
 	itemTable.RawSetString("changeset", changesetTable)
 
-	itemTable.RawSetString("metadata", metadata)
+	itemTable.RawSetString("metadata", RuntimeLuaConvertMap(l, item.Metadata))
 
 	l.Push(itemTable)
 	return 1
