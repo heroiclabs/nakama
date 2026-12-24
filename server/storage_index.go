@@ -150,6 +150,11 @@ func (si *LocalStorageIndex) Write(ctx context.Context, objects []*api.StorageOb
 					continue
 				}
 				if doc == nil {
+					// No indexed fields in the new value. Delete existing document from index, if any.
+					batch.Delete(si.storageIndexDocumentId(so.Collection, so.Key, so.UserId))
+
+					deletes++
+
 					continue
 				}
 
