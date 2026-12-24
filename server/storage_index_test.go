@@ -954,6 +954,52 @@ func TestLocalStorageIndex_WriteIndexesDefaultPermissions(t *testing.T) {
 	}
 }
 
+// An object that is updated so it no longer has any indexed fields must not stay in the index with its old value.
+func TestLocalStorageIndex_WriteDropsObjectsWithoutIndexedFields(t *testing.T) {
+	db := NewDB(t)
+	defer db.Close()
+
+	ctx := context.Background()
+
+	for _, indexOnly := range []bool{true, false} {
+		for _, wp := range storageWritePaths(ctx, db) {
+			t.Run(fmt.Sprintf("%s, index only %v", wp.name, indexOnly), func(t *testing.T) {
+				collection := GenerateString()
+				indexName := GenerateString()
+
+				storageIdx, err := NewLocalStorageIndex(logger, db, &StorageConfig{}, metrics)
+				require.NoError(t, err)
+				require.NoError(t, storageIdx.CreateIndex(ctx, indexName, collection, "", []string{"n"}, []string{}, 10, indexOnly))
+
+				write := func(value string) {
+					ops := StorageOpWrites{
+						{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "a", Value: value}},
+					}
+					wp.write(t, storageIdx, ops)
+				}
+				deleteStorageObjectsOnCleanup(t, db, storageIdx, StorageOpWrites{
+					{OwnerID: uuid.Nil.String(), Object: &api.WriteStorageObject{Collection: collection, Key: "a"}},
+				})
+
+				write(`{"n":1}`)
+				entries, _, err := storageIdx.List(ctx, uuid.Nil, indexName, "+value.n:1", 10, []string{}, "")
+				require.NoError(t, err)
+				require.Len(t, entries.Objects, 1)
+
+				write(`{"other":2}`)
+				entries, _, err = storageIdx.List(ctx, uuid.Nil, indexName, "+value.n:1", 10, []string{}, "")
+				require.NoError(t, err)
+				assert.Empty(t, entries.Objects, "object no longer has the indexed field")
+
+				write(`{"n":1}`)
+				entries, _, err = storageIdx.List(ctx, uuid.Nil, indexName, "+value.n:1", 10, []string{}, "")
+				require.NoError(t, err)
+				assert.Len(t, entries.Objects, 1, "object is indexed again once the field is back")
+			})
+		}
+	}
+}
+
 // Repeated writes to the same objects in one call, with more writes than sort.Sort keeps in input order, are
 // acknowledged in input order, and both the database and the index keep only the last write to each object.
 func TestLocalStorageIndex_WriteDuplicateObjects(t *testing.T) {
