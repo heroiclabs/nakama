@@ -371,8 +371,13 @@ func (c *Client) CheckGoogleToken(ctx context.Context, idToken string) (GooglePr
 		c.googleMutex.Lock()
 		if c.googleCertsRefreshAt < time.Now().UTC().Unix() {
 			certs := make(map[string]string, 3)
-			err := c.request(ctx, "google cert", "https://www.googleapis.com/oauth2/v1/certs", nil, &certs)
+			body, headers, err := c.requestRaw(ctx, "google cert", "https://www.googleapis.com/oauth2/v1/certs", nil)
 			if err != nil {
+				c.googleMutex.Unlock()
+				return nil, err
+			}
+			if err = json.Unmarshal(body, &certs); err != nil {
+				c.logger.Warn("error decoding social response", zap.String("provider", "google cert"), zap.Error(err))
 				c.googleMutex.Unlock()
 				return nil, err
 			}
@@ -403,6 +408,14 @@ func (c *Client) CheckGoogleToken(ctx context.Context, idToken string) (GooglePr
 				if newRefreshAt == 0 || newRefreshAt > currentCert.NotAfter.UTC().Unix() {
 					// Refresh all certs 1 hour before the soonest expiry is due.
 					newRefreshAt = currentCert.NotAfter.UTC().Unix() - 3600
+				}
+			}
+			if maxAge, ok := parseCacheControlMaxAge(headers); ok {
+				// Follow the lifetime advertised by the cache headers, but never cache
+				// the certificates past the point where the soonest one must be refreshed.
+				cacheRefreshAt := time.Now().UTC().Add(maxAge).Unix()
+				if newRefreshAt == 0 || cacheRefreshAt < newRefreshAt {
+					newRefreshAt = cacheRefreshAt
 				}
 			}
 			if len(newCerts) == 0 {
@@ -631,7 +644,7 @@ func (c *Client) CheckGameCenterID(ctx context.Context, playerID string, bundleI
 		return false, errors.New("gamecenter check error: error decoding signature")
 	}
 
-	body, err := c.requestRaw(ctx, "apple public key url", publicKeyURL, nil)
+	body, _, err := c.requestRaw(ctx, "apple public key url", publicKeyURL, nil)
 	if err != nil {
 		return false, err
 	}
@@ -975,7 +988,7 @@ func (c *Client) CheckFacebookLimitedLoginToken(ctx context.Context, appId strin
 }
 
 func (c *Client) request(ctx context.Context, provider, path string, headers map[string]string, to any) error {
-	body, err := c.requestRaw(ctx, provider, path, headers)
+	body, _, err := c.requestRaw(ctx, provider, path, headers)
 	if err != nil {
 		return err
 	}
@@ -987,11 +1000,11 @@ func (c *Client) request(ctx context.Context, provider, path string, headers map
 	return nil
 }
 
-func (c *Client) requestRaw(ctx context.Context, provider, path string, headers map[string]string) ([]byte, error) {
+func (c *Client) requestRaw(ctx context.Context, provider, path string, headers map[string]string) ([]byte, http.Header, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		c.logger.Warn("error constructing social request", zap.String("provider", provider), zap.Error(err))
-		return nil, err
+		return nil, nil, err
 	}
 	for k, v := range headers {
 		req.Header.Add(k, v)
@@ -999,23 +1012,41 @@ func (c *Client) requestRaw(ctx context.Context, provider, path string, headers 
 	resp, err := c.client.Do(req)
 	if err != nil {
 		c.logger.Warn("error executing social request", zap.String("provider", provider), zap.Error(err))
-		return nil, err
+		return nil, nil, err
 	}
 	body, err := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if err != nil {
 		c.logger.Warn("error reading social response", zap.String("provider", provider), zap.Error(err))
-		return nil, err
+		return nil, nil, err
 	}
 	switch resp.StatusCode {
 	case 200:
-		return body, nil
+		return body, resp.Header, nil
 	case 401:
-		return nil, &UnauthorizedError{Err: fmt.Errorf("%v url: %q, status code: %d, body: %q", provider, path, resp.StatusCode, body)}
+		return nil, nil, &UnauthorizedError{Err: fmt.Errorf("%v url: %q, status code: %d, body: %q", provider, path, resp.StatusCode, body)}
 	default:
 		c.logger.Warn("error response code from social request", zap.String("provider", provider), zap.Int("code", resp.StatusCode), zap.String("body", string(body)))
-		return nil, fmt.Errorf("%v url: %q, status code: %d, body: %q", provider, path, resp.StatusCode, body)
+		return nil, nil, fmt.Errorf("%v url: %q, status code: %d, body: %q", provider, path, resp.StatusCode, body)
 	}
+}
+
+// parseCacheControlMaxAge returns the max-age directive from a Cache-Control header, if present.
+func parseCacheControlMaxAge(header http.Header) (time.Duration, bool) {
+	for _, value := range header.Values("Cache-Control") {
+		for _, directive := range strings.Split(value, ",") {
+			name, arg, found := strings.Cut(directive, "=")
+			if !found || !strings.EqualFold(strings.TrimSpace(name), "max-age") {
+				continue
+			}
+			seconds, err := strconv.ParseInt(strings.Trim(strings.TrimSpace(arg), "\""), 10, 64)
+			if err != nil || seconds < 0 {
+				continue
+			}
+			return time.Duration(seconds) * time.Second, true
+		}
+	}
+	return 0, false
 }
 
 type UnauthorizedError struct {
