@@ -534,7 +534,7 @@ func (im *RuntimeJavascriptInitModule) getRegisteredFnIdentifier(r *goja.Runtime
 		if expStat, ok := exp.(*ast.ExpressionStatement); ok {
 			if callExp, ok := expStat.Expression.(*ast.CallExpression); ok {
 				if callee, ok := callExp.Callee.(*ast.DotExpression); ok {
-					if callee.Left.(*ast.Identifier).Name.String() == initFnVarName && callee.Identifier.Name.String() == registerFnName {
+					if left, ok := callee.Left.(*ast.Identifier); ok && left.Name.String() == initFnVarName && callee.Identifier.Name.String() == registerFnName {
 						if modNameArg, ok := callExp.ArgumentList[0].(*ast.Identifier); ok {
 							id := modNameArg.Name.String()
 							if r.Get(id).String() != rpcFnName {
@@ -1400,7 +1400,7 @@ func (im *RuntimeJavascriptInitModule) getHookFnIdentifier(bs *ast.BlockStatemen
 		if expStat, ok := exp.(*ast.ExpressionStatement); ok {
 			if callExp, ok := expStat.Expression.(*ast.CallExpression); ok {
 				if callee, ok := callExp.Callee.(*ast.DotExpression); ok {
-					if callee.Left.(*ast.Identifier).Name.String() == initVarName && callee.Identifier.Name.String() == registerFnName {
+					if left, ok := callee.Left.(*ast.Identifier); ok && left.Name.String() == initVarName && callee.Identifier.Name.String() == registerFnName {
 						if modNameArg, ok := callExp.ArgumentList[0].(*ast.Identifier); ok {
 							return modNameArg.Name.String(), nil
 						} else if modNameArg, ok := callExp.ArgumentList[0].(*ast.StringLiteral); ok {
@@ -1515,7 +1515,7 @@ func (im *RuntimeJavascriptInitModule) getRtHookFnIdentifier(r *goja.Runtime, bs
 		if expStat, ok := exp.(*ast.ExpressionStatement); ok {
 			if callExp, ok := expStat.Expression.(*ast.CallExpression); ok {
 				if callee, ok := callExp.Callee.(*ast.DotExpression); ok {
-					if callee.Left.(*ast.Identifier).Name.String() == initVarName && callee.Identifier.Name.String() == registerFnName {
+					if left, ok := callee.Left.(*ast.Identifier); ok && left.Name.String() == initVarName && callee.Identifier.Name.String() == registerFnName {
 						if modNameArg, ok := callExp.ArgumentList[0].(*ast.Identifier); ok {
 							id := modNameArg.Name.String()
 							if r.Get(id).String() != rtFnName {
@@ -1936,7 +1936,7 @@ func (im *RuntimeJavascriptInitModule) getMatchHookFnIdentifier(r *goja.Runtime,
 		if expStat, ok := exp.(*ast.ExpressionStatement); ok {
 			if callExp, ok := expStat.Expression.(*ast.CallExpression); ok {
 				if callee, ok := callExp.Callee.(*ast.DotExpression); ok {
-					if callee.Left.(*ast.Identifier).Name.String() == initFnVarName && callee.Identifier.Name == "registerMatch" {
+					if left, ok := callee.Left.(*ast.Identifier); ok && left.Name.String() == initFnVarName && callee.Identifier.Name == "registerMatch" {
 						if modNameArg, ok := callExp.ArgumentList[0].(*ast.Identifier); ok {
 							id := modNameArg.Name.String()
 							if r.Get(id).String() != modName {
