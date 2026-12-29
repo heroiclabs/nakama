@@ -87,6 +87,87 @@ function matchSignal(ctx, logger, nk, dispatcher, tick, state, data) { return { 
 	require.Equal(t, "matchSignal", matchHandlers.Get("lobby").signalFn)
 }
 
+// Statements in InitModule that call a method on anything other than a plain identifier must be skipped when looking up
+// registered functions, see https://github.com/heroiclabs/nakama/issues/724.
+func TestJavascriptModuleSkipsUnrelatedMethodCallsInInitModule(t *testing.T) {
+	statements := map[string]string{
+		"new expression":     `(new Test()).test();`,
+		"nested property":    `nested.inner.test();`,
+		"call result":        `create().test();`,
+		"inside a try block": `try { (new Test()).test(); } catch (e) {}`,
+	}
+
+	registrations := map[string]struct {
+		register string
+		check    func(t *testing.T, callbacks *RuntimeJavascriptCallbacks, matchHandlers *RuntimeJavascriptMatchHandlers)
+	}{
+		"rpc": {
+			register: `initializer.registerRpc('ping', handler);`,
+			check: func(t *testing.T, callbacks *RuntimeJavascriptCallbacks, _ *RuntimeJavascriptMatchHandlers) {
+				require.Equal(t, "handler", callbacks.Rpc["ping"])
+			},
+		},
+		"request hook": {
+			register: `initializer.registerBeforeGetAccount(handler);`,
+			check: func(t *testing.T, callbacks *RuntimeJavascriptCallbacks, _ *RuntimeJavascriptMatchHandlers) {
+				require.Equal(t, "handler", callbacks.Before[API_PREFIX_LOWERCASE+"getaccount"])
+			},
+		},
+		"realtime hook": {
+			register: `initializer.registerRtBefore('ChannelJoin', handler);`,
+			check: func(t *testing.T, callbacks *RuntimeJavascriptCallbacks, _ *RuntimeJavascriptMatchHandlers) {
+				require.Equal(t, "handler", callbacks.Before[RTAPI_PREFIX_LOWERCASE+"channeljoin"])
+			},
+		},
+		"match": {
+			register: `initializer.registerMatch('lobby', {
+    matchInit: handler,
+    matchJoinAttempt: handler,
+    matchJoin: handler,
+    matchLeave: handler,
+    matchLoop: handler,
+    matchTerminate: handler,
+    matchSignal: handler
+  });`,
+			check: func(t *testing.T, _ *RuntimeJavascriptCallbacks, matchHandlers *RuntimeJavascriptMatchHandlers) {
+				require.NotNil(t, matchHandlers.Get("lobby"))
+				require.Equal(t, "handler", matchHandlers.Get("lobby").initFn)
+			},
+		},
+	}
+
+	for registrationName, registration := range registrations {
+		for statementName, statement := range statements {
+			t.Run(registrationName+"/"+statementName, func(t *testing.T) {
+				dir := t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "index.js"), []byte(`
+function Test() {}
+Test.prototype.test = function() {};
+function create() { return new Test(); }
+var nested = { inner: new Test() };
+
+function handler() {}
+
+function InitModule(ctx, logger, nk, initializer) {
+  `+statement+`
+  `+registration.register+`
+}
+`), 0o644))
+
+				config := NewConfig(zap.NewNop())
+				modCache, err := cacheJavascriptModules(zap.NewNop(), dir, "")
+				require.NoError(t, err)
+				matchHandlers := &RuntimeJavascriptMatchHandlers{mapping: make(map[string]*jsMatchHandlers)}
+
+				callbacks, err := evalRuntimeModules(&RuntimeProviderJS{logger: zap.NewNop(), config: config}, modCache, matchHandlers, nil, nil, nil, nil, func(RuntimeExecutionMode, string) {}, false)
+
+				require.NoError(t, err)
+				registration.check(t, callbacks, matchHandlers)
+			})
+		}
+	}
+}
+
 func TestRuntimeJavascriptRequestHooksRun(t *testing.T) {
 	ctx := context.Background()
 
