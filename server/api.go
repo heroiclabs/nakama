@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/felixge/httpsnoop"
 	"github.com/gofrs/uuid/v5"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/gorilla/handlers"
@@ -108,6 +109,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		ctx = contextWithTraceId(ctx)
 		ctx, err := securityInterceptorFunc(logger, config, sessionCache, ctx, req, info)
 		if err != nil {
+			logger.Debug("API request rejected", zap.String("method", info.FullMethod), zap.Error(err))
 			return nil, err
 		}
 		return handler(ctx, req)
@@ -245,7 +247,7 @@ func StartApiServer(logger *zap.Logger, startupLogger *zap.Logger, db *sql.DB, p
 		w.Header().Add("Cache-Control", "no-store, no-cache, must-revalidate")
 
 		// Allow GRPC Gateway to handle the request.
-		handlerWithCompression.ServeHTTP(w, r)
+		serveWithDebugLog(logger, config, handlerWithCompression, w, r)
 	})
 
 	// Enable CORS on all requests.
@@ -338,6 +340,33 @@ func newGatewayCompressionHandler(minSizeBytes int, maxBodySizeBytes int64, next
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodySizeBytes)
 		handlerWithCompressDecompressRequest.ServeHTTP(w, r)
 	}), nil
+}
+
+// serveWithDebugLog serves the request and, if debug logging is enabled, logs its outcome. Credentials are never logged,
+// so only the authorization scheme is recorded and the query string, which may carry an HTTP key, is left out.
+func serveWithDebugLog(logger *zap.Logger, config Config, next http.Handler, w http.ResponseWriter, r *http.Request) {
+	if !logger.Core().Enabled(zap.DebugLevel) {
+		next.ServeHTTP(w, r)
+		return
+	}
+
+	// Read request details up front, handlers are free to modify the request.
+	method, path := r.Method, r.URL.Path
+	clientIP, clientPort := extractClientAddressFromRequest(logger, config, r)
+	authScheme := "none"
+	if auth := r.Header.Get("Authorization"); auth != "" {
+		switch scheme, _, _ := strings.Cut(auth, " "); scheme {
+		case "Basic", "Bearer":
+			authScheme = scheme
+		default:
+			// The value may be a bare key or token, so it must not be logged.
+			authScheme = "unknown"
+		}
+	}
+
+	m := httpsnoop.CaptureMetrics(next, w, r)
+
+	logger.Debug("HTTP request", zap.String("method", method), zap.String("path", path), zap.String("client_ip", clientIP), zap.String("client_port", clientPort), zap.String("auth_scheme", authScheme), zap.Int("status", m.Code), zap.Duration("duration", m.Duration))
 }
 
 // contextWithTraceId keeps any trace ID already on the context, such as the one set for a gateway HTTP request.

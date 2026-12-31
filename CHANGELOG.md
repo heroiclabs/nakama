@@ -4,6 +4,8 @@ All notable changes to this project are documented below.
 The format is based on [keep a changelog](http://keepachangelog.com) and this project uses [semantic versioning](http://semver.org).
 
 [Unreleased]
+### Added
+- Log HTTP requests and rejected API requests at debug level.
 
 ## [3.43.1] - 2026-12-19
 ### Changed

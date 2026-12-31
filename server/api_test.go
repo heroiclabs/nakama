@@ -39,6 +39,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -323,5 +324,30 @@ func TestWWWAuthenticateHeaderOnUnauthenticated(t *testing.T) {
 	body := rec.Body.String()
 	if !strings.Contains(body, "Auth token required") {
 		t.Fatalf("expected JSON error body to contain message, got %q", body)
+	}
+}
+
+func TestServeWithDebugLog(t *testing.T) {
+	core, logs := observer.New(zap.DebugLevel)
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) })
+
+	r := httptest.NewRequest(http.MethodPost, "/v2/rpc/test?http_key=secretkey", nil)
+	r.Header.Set("Authorization", "secrettoken")
+	w := httptest.NewRecorder()
+	serveWithDebugLog(zap.New(core), NewConfig(zap.NewNop()), next, w, r)
+
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("unexpected status: %v", w.Code)
+	}
+	entries := logs.FilterMessage("HTTP request").All()
+	if len(entries) != 1 {
+		t.Fatalf("expected one log entry, got %v", len(entries))
+	}
+	fields := entries[0].ContextMap()
+	if fields["path"] != "/v2/rpc/test" || fields["auth_scheme"] != "unknown" || fields["status"] != int64(http.StatusUnauthorized) {
+		t.Fatalf("unexpected log fields: %v", fields)
+	}
+	if strings.Contains(fmt.Sprint(fields), "secret") {
+		t.Fatalf("credentials were logged: %v", fields)
 	}
 }
